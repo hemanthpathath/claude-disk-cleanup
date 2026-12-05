@@ -98,3 +98,7 @@ python3 tests/test_worktrees.py # end-to-end test on a throwaway repository
 ```
 
 Logs: `~/Library/Logs/DiskCleanup/`, newest at `last.log`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
