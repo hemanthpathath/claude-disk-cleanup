@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""End-to-end test of the worktree step on a throwaway repo. Run: python3 tests/test_worktrees.py
+Builds a fake home with a bare 'remote', a main clone and one worktree per case, fake Claude app
+records and transcripts, then checks preview changes nothing and apply removes exactly the right set."""
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+TOOL = Path(__file__).resolve().parent.parent / "bin/disk_cleanup.py"
+PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+OLD = time.time() - 5 * 86400
+
+
+def sh(*a, cwd=None, check=True, env=None):
+    r = subprocess.run(a, cwd=cwd, capture_output=True, text=True, env=env)
+    if check and r.returncode:
+        raise RuntimeError(f"{a}: {r.stderr}")
+    return r.stdout.strip()
+
+
+def git(*a, cwd):
+    return sh("git", "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", *a, cwd=cwd)
+
+
+def make_old(wt: Path):
+    gd = Path(git("rev-parse", "--absolute-git-dir", cwd=wt))
+    for p in [gd / "logs/HEAD", gd / "HEAD", *wt.iterdir()]:
+        if p.exists():
+            os.utime(p, (OLD, OLD), follow_symlinks=False)
+
+
+def main():
+    tmp = Path(tempfile.mkdtemp(prefix="dc-test-")).resolve()
+    home = tmp / "home"
+    (home / ".config/disk-cleanup").mkdir(parents=True)
+    remote = tmp / "remote.git"
+    sh("git", "init", "-q", "--bare", "-b", "main", str(remote))
+    repo = home / "code/repo"
+    repo.parent.mkdir(parents=True)
+    sh("git", "clone", "-q", str(remote), str(repo))
+    (repo / "a.txt").write_text("a\n")
+    (repo / ".gitignore").write_text(".env\nnode_modules/\ndata/\n")
+    git("add", ".", cwd=repo); git("commit", "-qm", "init", cwd=repo); git("push", "-q", "origin", "HEAD:main", cwd=repo)
+    wts = repo / ".claude/worktrees"
+
+    def add(name, branch=None, push=True, detach=False):
+        p = wts / name
+        if detach:
+            git("worktree", "add", "-q", "--detach", str(p), "HEAD", cwd=repo)
+        else:
+            git("worktree", "add", "-q", "-b", branch or f"b/{name}", str(p), "HEAD", cwd=repo)
+            if push:
+                git("push", "-q", "origin", f"{branch or 'b/' + name}", cwd=p)
+        return p
+
+    expect = {}
+    p = add("clean"); expect["clean"] = "remove"
+    p = add("dirty"); (p / "a.txt").write_text("changed\n"); expect["dirty"] = "keep"
+    p = add("untracked"); (p / "new.txt").write_text("x"); expect["untracked"] = "keep"
+    p = add("unpushed"); (p / "b.txt").write_text("b"); git("add", ".", cwd=p); git("commit", "-qm", "local", cwd=p); expect["unpushed"] = "keep"
+    p = add("detached", detach=True); expect["detached"] = "remove"
+    p = add("merging"); expect["merging"] = "keep"
+    p = add("recent"); expect["recent"] = "keep"
+    p = add("workspace-1"); expect["workspace-1"] = "keep"          # protected by config glob
+    p = add("live-lock"); expect["live-lock"] = "keep"
+    p = add("stale-lock"); expect["stale-lock"] = "remove"
+    p = add("chat-open"); expect["chat-open"] = "keep"
+    p = add("chat-archived"); expect["chat-archived"] = "remove"
+    p = add("cli-chat"); expect["cli-chat"] = "keep"                # only a terminal transcript names it
+    p = add("in-use"); expect["in-use"] = "keep"
+    p = add("dotenv"); (p / ".env").write_text("SECRET=1\n"); (p / "node_modules").mkdir(); (p / "node_modules/x.js").write_text("x" * 1000); expect["dotenv"] = "remove"
+    p = add("bigdata"); (p / "data").mkdir(); (p / "data/db.bin").write_bytes(os.urandom(60 * 1024 * 1024)); expect["bigdata"] = "keep"
+    p = add("skipwt"); git("update-index", "--skip-worktree", "a.txt", cwd=p); (p / "a.txt").write_text("hidden\n"); expect["skipwt"] = "keep"
+    p = add("reflog")
+    (p / "c.txt").write_text("c"); git("add", ".", cwd=p); git("commit", "-qm", "amended away", cwd=p)
+    lost_sha = git("rev-parse", "HEAD", cwd=p); git("reset", "-q", "--hard", "HEAD~1", cwd=p); expect["reflog"] = "remove"
+    p = add("sp ace é", branch="b/space"); expect["sp ace é"] = "remove"
+    p = add("sym-1"); expect["sym-1"] = "keep"            # protected through a symlinked folder in the pattern
+    p = add("badlog"); expect["badlog"] = "remove"        # history log names a commit git no longer has
+    (p / "d.txt").write_text("d"); git("add", ".", cwd=p); git("commit", "-qm", "kept by history only", cwd=p)
+    badlog_sha = git("rev-parse", "HEAD", cwd=p); git("reset", "-q", "--hard", "HEAD~1", cwd=p)
+    p = add("submod"); (p / ".gitmodules").write_text('[submodule "x"]\n\tpath = x\n\turl = ../x\n')
+    git("add", ".gitmodules", cwd=p); git("commit", "-qm", "sub", cwd=p); git("push", "-q", "origin", "b/submod", cwd=p); expect["submod"] = "keep"
+
+    # worktrees outside .claude/worktrees: someone's own copy (kept) and one opted in via clean_also
+    for name in ("mine", "scratch-1"):
+        git("worktree", "add", "-q", "-b", f"b/{name}", str(repo.parent / name), "HEAD", cwd=repo)
+        git("push", "-q", "origin", f"b/{name}", cwd=repo.parent / name)
+        make_old(repo.parent / name)
+    for name in expect:
+        if name != "recent":
+            make_old(wts / name)
+    gd = lambda n: Path(git("rev-parse", "--absolute-git-dir", cwd=wts / n))
+    (gd("merging") / "MERGE_HEAD").write_text(git("rev-parse", "HEAD", cwd=repo) + "\n")
+    gdb = gd("badlog")
+    with open(gdb / "logs/HEAD", "a") as f:  # a commit missing from the object store
+        f.write(f"{'1' * 40} {'2' * 40} t <t@t> 1700000000 +0000\treset: bogus\n")
+    make_old(wts / "badlog")
+    os.symlink(repo.parent, home / "link")
+    # Claude stamps helper locks with the start time in UTC (not local time), so the check compares in UTC
+    me = os.getpid()
+    start = sh("ps", "-o", "lstart=", "-p", str(me), env={**os.environ, "TZ": "UTC", "LC_ALL": "C"})
+    git("worktree", "lock", "--reason", f"claude agent agent-x (pid {me} start {start})", str(wts / "live-lock"), cwd=repo)
+    git("worktree", "lock", "--reason", "claude agent agent-y (pid 99999 start Mon Jan  5 10:00:00 2026)", str(wts / "stale-lock"), cwd=repo)
+
+    app = home / "Library/Application Support/Claude/claude-code-sessions/acct/org"
+    app.mkdir(parents=True)
+    rec = lambda sid, cwd, arch: (app / f"local_{sid}.json").write_text(json.dumps(
+        {"sessionId": f"local_{sid}", "cliSessionId": sid, "cwd": str(cwd), "isArchived": arch}))
+    rec("open1", wts / "chat-open", False)
+    rec("arch1", wts / "chat-archived", True)
+    rec("main1", repo, False)  # a chat working in the main clone must not protect its worktrees
+    proj = home / ".claude/projects/-code-repo"
+    proj.mkdir(parents=True)
+    (proj / "cli1.jsonl").write_text(json.dumps({"cwd": str(wts / "cli-chat"), "type": "user"}) + "\n")
+    (proj / "arch1.jsonl").write_text(json.dumps({"cwd": str(wts / "chat-archived")}) + "\n")
+    holder = subprocess.Popen(["sleep", "300"], cwd=wts / "in-use")
+
+    (home / ".config/disk-cleanup/config.ini").write_text(
+        f"[paths]\nprotect =\n    {wts}/workspace-*\n    {home}/link/repo/.claude/worktrees/sym-*\nclean_also =\n    {repo.parent}/scratch-*\n"
+        f"repos =\n    {repo}\nrun_dirs =\n")
+    env = {**os.environ, "DC_HOME": str(home), "DC_STEPS": "worktrees", "LC_ALL": "fr_FR.UTF-8", "LANG": "fr_FR.UTF-8"}
+
+    def state():
+        return sh("git", "worktree", "list", "--porcelain", cwd=repo) + "".join(
+            sorted(str(x) for x in wts.glob("*/")))
+
+    fails = []
+    try:
+        before = state()
+        out = sh(PY, str(TOOL), env=env)
+        if state() != before:
+            fails.append("preview changed something")
+        out = sh(PY, str(TOOL), "--apply", env=env)
+        print(out)
+        for name, want in expect.items():
+            got = "keep" if (wts / name).exists() else "remove"
+            if got != want:
+                fails.append(f"{name}: expected {want}, got {got}")
+        if not (repo.parent / "mine").exists():
+            fails.append("mine: a personal worktree was removed")
+        if (repo.parent / "scratch-1").exists():
+            fails.append("scratch-1: opted in via clean_also but kept")
+        refs = sh("git", "for-each-ref", "--format=%(refname) %(objectname)", "refs/backup", cwd=repo)
+        for name, want in expect.items():
+            if want == "remove" and f"/{name.replace(' ', '_').replace('é', '_')}-" not in refs.replace(" ", " "):
+                if not any(name.split()[0] in l for l in refs.splitlines()):
+                    fails.append(f"{name}: no backup ref")
+        if badlog_sha not in refs:
+            fails.append("badlog: commit only its history had got no backup ref")
+        if lost_sha not in refs:
+            fails.append("reflog-only commit has no backup ref")
+        tgzs = list((home / "Library/Application Support/DiskCleanup/backups").rglob("*.tgz"))
+        dot = [t for t in tgzs if "dotenv" in t.name]
+        if not dot or ".env" not in tarfile.open(dot[0]).getnames():
+            fails.append(".env was not saved")
+        elif any("node_modules" in n for n in tarfile.open(dot[0]).getnames()):
+            fails.append("node_modules went into the backup")
+        if not os.path.isdir(wts / "live-lock") or "locked" not in sh("git", "worktree", "list", "--porcelain", cwd=repo):
+            fails.append("live lock was released")
+    finally:
+        holder.kill()
+    print("\nFAILED:\n  " + "\n  ".join(fails) if fails else f"\nall {len(expect)} cases passed ({tmp})")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
