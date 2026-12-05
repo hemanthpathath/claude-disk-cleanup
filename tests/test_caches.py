@@ -4,6 +4,7 @@ Checks: a cache a running program uses is skipped in preview and apply alike; ca
 cache_wipe_min_gb limit are kept; bigger ones are wiped; Go cache entries are removed only if still
 unused right before deletion. Real caches are never touched (only DC_HOME and a fake GOCACHE)."""
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -27,7 +28,11 @@ def main():
     tmp = Path(tempfile.mkdtemp(prefix="dc-cache-test-")).resolve()
     home = tmp / "home"
     (home / ".config/disk-cleanup").mkdir(parents=True)
-    (home / ".config/disk-cleanup/config.ini").write_text("[limits]\ncache_wipe_min_gb = 0.02\n")  # about 20 MB
+    big1, big2 = home / "big1", home / "big2"
+    fill(big1, 2); fill(big2, 2)
+    (home / ".config/disk-cleanup/config.ini").write_text(
+        f"[limits]\ncache_wipe_min_gb = 0.02\n[paths]\nreport =\n    {big1}\n    {big2}\n")  # limit about 20 MB
+    os.environ["DC_HOME"] = str(home)  # before the import below: state and settings go to the fake home
     pip = home / "Library/Caches/pip"
     yarn = home / "Library/Caches/Yarn"
     npm = home / ".npm/_cacache"
@@ -49,6 +54,42 @@ def main():
         fails.append("Go: an entry used since the scan was deleted")
     if dc.remove_if_still_old(str(old), 6 * 60) != 100 or old.exists():
         fails.append("Go: a still-unused entry was not deleted")
+
+    # Go cache: one walk finds the old entries and the total, matching du
+    gc = tmp / "gc-unit"
+    (gc / "ab").mkdir(parents=True)
+    (gc / "README").write_text("r" * 5000)
+    for name, age_h in (("old", 10), ("new", 1)):
+        f = gc / "ab" / name
+        f.write_bytes(os.urandom(300_000))
+        os.utime(f, (time.time() - age_h * 3600,) * 2)
+    old_list, total_k = dc.go_cache_scan(gc, 6 * 60)
+    if [Path(p).name for p, _ in old_list] != ["old"]:
+        fails.append(f"Go scan picked {old_list}, want only the old entry")
+    du = int(subprocess.run(["du", "-sk", str(gc)], capture_output=True, text=True).stdout.split()[0])
+    if abs(du - total_k) > 16:
+        fails.append(f"Go scan total {total_k} KB differs from du {du} KB")
+
+    # report: sizes measured once, reused for a day, measured again when older or the file is damaged
+    calls = []
+    real_du = dc.du_k
+    dc.du_k = lambda *p: calls.append(p) or real_du(*p)
+    ctx = dc.Ctx(False)
+    sizes = dc.STATE / "report-sizes.json"
+
+    def report_calls():
+        calls.clear(); dc.step_report(ctx); return len(calls)
+    if report_calls() != 2:
+        fails.append("report: first run did not measure both folders")
+    if report_calls() != 0:
+        fails.append("report: sizes from minutes ago were measured again")
+    d = json.loads(sizes.read_text()); d[str(big1)][1] -= 25 * 3600; sizes.write_text(json.dumps(d))
+    if report_calls() != 1:
+        fails.append("report: a size older than a day was not measured again")
+    sizes.write_text("{broken")
+    if report_calls() != 2:
+        fails.append("report: a damaged sizes file was not ignored")
+    dc.du_k = real_du
 
     env = {**os.environ, "DC_HOME": str(home), "DC_STEPS": "caches"}
     gocache = None

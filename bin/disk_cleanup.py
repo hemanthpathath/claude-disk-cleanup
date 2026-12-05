@@ -222,19 +222,22 @@ def tilde(p: str) -> str:
 
 
 # ----------------------------------------------------------------------------- caches
-def files_older(root: Path, minutes: int):
+def go_cache_scan(root: Path, minutes: int) -> tuple[list[tuple[str, int]], int]:
+    """One walk of the Go build cache: entries unused for `minutes` (path, bytes), and the whole
+    cache's disk use in KB (counted as du does), so the cache is not walked a second time."""
     cutoff = time.time() - minutes * 60
+    old, used = [], 0
     for dirpath, _, files in os.walk(root):
-        if dirpath == str(root):
-            continue  # Go keeps README/trim.txt at the top; entries live in subdirectories
         for f in files:
             p = os.path.join(dirpath, f)
             try:
                 st = os.lstat(p)
             except OSError:
                 continue
-            if st.st_mtime < cutoff:
-                yield p, st.st_size
+            used += st.st_blocks * 512
+            if dirpath != str(root) and st.st_mtime < cutoff:  # README/trim.txt sit at the top
+                old.append((p, st.st_size))
+    return old, used // 1024
 
 
 def remove_if_still_old(p: str, minutes: int) -> int | None:
@@ -257,9 +260,9 @@ def step_caches(ctx: Ctx):
     gocache = run(["go", "env", "GOCACHE"]).stdout.strip() if have("go") else ""
     if gocache and (Path(gocache) / "README").exists() and not under(real(gocache), never):
         mins = cfg_int(ctx, "go_idle_hours") * 60
-        old = list(files_older(Path(gocache), mins))
+        old, total_k = go_cache_scan(Path(gocache), mins)
         k = sum(s for _, s in old) // 1024
-        say(f"Go build cache: {gb(k)} unused for {mins // 60}h+, of {gb(du_k(gocache))}")
+        say(f"Go build cache: {gb(k)} unused for {mins // 60}h+, of {gb(total_k)}")
         if ctx.apply:
             freed = skipped = 0
             for p, _ in old:
@@ -943,10 +946,35 @@ def step_report(ctx: Ctx):
     step("For you to decide (never removed)")
     paths = [HOME / ".codex", HOME / ".colima", HOME / "Library/Containers/com.docker.docker",
              HOME / ".gradle", HOME / "Library/Developer/CoreSimulator"] + [Path(p) for p in cfg_paths(ctx, "report")]
-    rows = [(du_k(p), p) for p in paths if os.path.exists(p)]
-    for k, p in sorted(rows, key=lambda r: -r[0]):
+    # these are only reported, so a size measured within a day is good enough (du on them is slow)
+    f = STATE / "report-sizes.json"
+    try:
+        known = json.loads(f.read_text())
+        known = known if isinstance(known, dict) else {}
+    except Exception:
+        known = {}
+    now, rows, keep = time.time(), [], {}
+    for p in paths:
+        if not os.path.exists(p):
+            continue
+        e = known.get(str(p))
+        if (isinstance(e, list) and len(e) == 2 and all(isinstance(x, (int, float)) for x in e)
+                and 0 <= now - e[1] < 86400):
+            k, at = int(e[0]), e[1]
+        else:
+            k, at = du_k(p), now
+        keep[str(p)] = [k, at]
+        rows.append((k, p, at))
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        f.with_suffix(".tmp").write_text(json.dumps(keep))
+        os.replace(f.with_suffix(".tmp"), f)
+    except OSError:
+        pass
+    for k, p, at in sorted(rows, key=lambda r: -r[0]):
         if k > 1048576:
-            say(f"{gb(k):>9}  {tilde(str(p))}")
+            age = int((now - at) // 3600)
+            say(f"{gb(k):>9}  {tilde(str(p))}" + (f"  (measured {age} h ago)" if age else ""))
     say("Chat transcripts are never touched. Archive finished chats in the Claude app so their worktrees can go.")
 
 

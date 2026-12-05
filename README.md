@@ -106,7 +106,8 @@ Logs: `~/Library/Logs/DiskCleanup/`, newest at `last.log`. Each step's time is i
 To stay fast it remembers which folders each chat transcript names, in
 `~/Library/Application Support/DiskCleanup/transcript-folders.json`, and later reads only lines added
 since. A transcript that was replaced, shrank or changed is read in full again. Deleting the file is
-safe; the next run reads everything.
+safe; the next run reads everything. Sizes of the big report-only folders are measured at most once a
+day (`report-sizes.json`, same folder) and shown with their age.
 
 ## License
 
