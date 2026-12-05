@@ -52,6 +52,9 @@ idle_hours = 24
 go_idle_hours = 6
 # Agent run workspaces and Xcode build products older than this are removed.
 run_days = 14
+# The golangci-lint, npm, pip and Yarn caches are wiped whole only when bigger than this, so builds
+# do not start cold every time for little space.
+cache_wipe_min_gb = 5
 # Ignored files (like .env) larger than this in total keep a worktree, rather than being lost.
 ignored_backup_mb = 50
 
@@ -125,6 +128,10 @@ def load_config() -> configparser.ConfigParser:
 
 def cfg_int(ctx: Ctx, key: str) -> int:
     return ctx.cfg.getint("limits", key)
+
+
+def cfg_float(ctx: Ctx, key: str) -> float:
+    return ctx.cfg.getfloat("limits", key)
 
 
 def cfg_paths(ctx: Ctx, key: str) -> list[str]:
@@ -230,6 +237,19 @@ def files_older(root: Path, minutes: int):
                 yield p, st.st_size
 
 
+def remove_if_still_old(p: str, minutes: int) -> int | None:
+    """Delete a cache file only if it is still unused for `minutes` right now (Go touches entries
+    it uses), so a build that picked it up after the scan keeps it. Returns bytes freed, None if kept."""
+    try:
+        st = os.lstat(p)
+        if st.st_mtime >= time.time() - minutes * 60:
+            return None
+        os.remove(p)
+        return st.st_size
+    except OSError:
+        return None
+
+
 def step_caches(ctx: Ctx):
     step(f"Build caches")
     never = [real(p) for p in cfg_paths(ctx, "never")]
@@ -241,19 +261,28 @@ def step_caches(ctx: Ctx):
         k = sum(s for _, s in old) // 1024
         say(f"Go build cache: {gb(k)} unused for {mins // 60}h+, of {gb(du_k(gocache))}")
         if ctx.apply:
+            freed = skipped = 0
             for p, _ in old:
-                try:
-                    os.remove(p)
-                except OSError:
-                    pass
-            ctx.removed_k += k
+                n = remove_if_still_old(p, mins)
+                if n is None:
+                    skipped += 1
+                else:
+                    freed += n
+            if skipped:
+                say(f"  {skipped} entries were used by a build since the scan and were kept")
+            ctx.removed_k += freed // 1024
     simple = [
         ("golangci-lint cache", HOME / "Library/Caches/golangci-lint"),
         ("npm download cache", HOME / ".npm/_cacache"),
         ("pip cache", HOME / "Library/Caches/pip"),
         ("Yarn cache", HOME / "Library/Caches/Yarn"),
     ]
-    busy = in_use_paths() if ctx.apply else set()
+    try:
+        busy = in_use_paths()  # in preview too, so preview promises only what apply will do
+    except RuntimeError as ex:
+        say(f"{ex}; the caches below are left alone")
+        simple = []
+    min_gb = cfg_float(ctx, "cache_wipe_min_gb")
     for name, p in simple:
         if not p.exists() or under(real(p), never):
             continue
@@ -263,6 +292,9 @@ def step_caches(ctx: Ctx):
         k = du_k(p)
         if k < 10240:
             continue
+        if k < min_gb * 1024 * 1024:
+            say(f"{name}: {gb(k)}, kept (wiped only above {min_gb:g} GB, cache_wipe_min_gb in settings)")
+            continue
         say(f"{name}: {gb(k)}")
         if ctx.apply:
             if name.startswith("golangci") and have("golangci-lint"):
@@ -270,6 +302,11 @@ def step_caches(ctx: Ctx):
             else:
                 shutil.rmtree(p, ignore_errors=True)
             ctx.removed_k += k
+
+
+def step_xcode_brew(ctx: Ctx):
+    step("Xcode build products, unavailable simulators, Homebrew downloads")
+    never = [real(p) for p in cfg_paths(ctx, "never")]
     dd = HOME / "Library/Developer/Xcode/DerivedData"
     if dd.exists() and not under(real(dd), never):
         cutoff = time.time() - cfg_int(ctx, "run_days") * 86400
@@ -876,7 +913,7 @@ def main() -> int:
     if not apply:
         print("(preview: nothing is changed)")
     rc = 0
-    steps = {"caches": step_caches, "worktrees": step_worktrees, "commands": step_commands,
+    steps = {"caches": step_caches, "xcode": step_xcode_brew, "worktrees": step_worktrees, "commands": step_commands,
              "docker": step_docker, "runs": step_runs, "report": step_report}
     only = [x.strip() for x in os.environ.get("DC_STEPS", "").split(",") if x.strip()]
     for fn in ([steps[x] for x in only] if only else steps.values()):

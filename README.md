@@ -18,8 +18,8 @@ From a terminal: `disk-cleanup` (preview) or `disk-cleanup --apply`.
 | Step | Removed | Kept |
 | --- | --- | --- |
 | Worktrees made by Claude (under `.claude/worktrees/`, holding a Claude helper lock, or recorded by the Claude app) plus any you opt in with `clean_also` | when clean, every commit is on a remote, and unused for a day | see the list below |
-| Go build cache | entries unused for 6 hours (Go refreshes used ones hourly) | everything a running build uses |
-| golangci-lint, npm, pip, Yarn caches | whole cache | a cache a running program has open |
+| Go build cache | entries unused for 6 hours (Go refreshes used ones hourly), each re-checked just before it is deleted | everything a running build uses |
+| golangci-lint, npm, pip, Yarn caches | whole cache, only when over 5 GB (`cache_wipe_min_gb`) | smaller caches; a cache a running program has open |
 | Xcode DerivedData, Homebrew downloads | untouched for 14 days | the rest |
 | Docker | stopped compose stacks whose folder is gone (seen gone on two runs), untagged images, build cache older than 7 days | running stacks, **volumes** |
 | Agent run folders (`run_dirs`) | a run's `workspace` older than 14 days once the run has finished | the run's brief, record and turns |
@@ -61,6 +61,8 @@ chat_days = 14
 idle_hours = 24
 go_idle_hours = 6
 run_days = 14
+# lint, npm, pip and Yarn caches are wiped whole only above this size
+cache_wipe_min_gb = 5
 ignored_backup_mb = 50
 
 [paths]
@@ -95,6 +97,7 @@ Needs macOS 14+, Xcode command line tools (`xcode-select --install`), git.
 ./build.sh && ./install.sh      # app to ~/Applications, starts at login, `disk-cleanup` command
 ./uninstall.sh                  # keeps settings, logs and backups
 python3 tests/test_worktrees.py # end-to-end test on a throwaway repository
+python3 tests/test_caches.py    # cache step on a throwaway home folder
 ```
 
 Logs: `~/Library/Logs/DiskCleanup/`, newest at `last.log`.
