@@ -98,9 +98,15 @@ Needs macOS 14+, Xcode command line tools (`xcode-select --install`), git.
 ./uninstall.sh                  # keeps settings, logs and backups
 python3 tests/test_worktrees.py # end-to-end test on a throwaway repository
 python3 tests/test_caches.py    # cache step on a throwaway home folder
+python3 tests/test_transcripts.py # remembered transcript scan
 ```
 
-Logs: `~/Library/Logs/DiskCleanup/`, newest at `last.log`.
+Logs: `~/Library/Logs/DiskCleanup/`, newest at `last.log`. Each step's time is in the log, with a summary line at the end.
+
+To stay fast it remembers which folders each chat transcript names, in
+`~/Library/Application Support/DiskCleanup/transcript-folders.json`, and later reads only lines added
+since. A transcript that was replaced, shrank or changed is read in full again. Deleting the file is
+safe; the next run reads everything.
 
 ## License
 

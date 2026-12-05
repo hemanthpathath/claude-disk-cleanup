@@ -339,6 +339,77 @@ def step_xcode_brew(ctx: Ctx):
 
 
 # ----------------------------------------------------------------------------- chats
+TX_CWD_RE = re.compile(rb'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"')
+TX_CACHE_VERSION = 2
+
+
+REAL_ONCE: dict[str, str] = {}
+
+
+def real_once(p: str) -> str:
+    """real() remembered for this run: transcripts repeat the same folders, and resolving some is slow
+    (on macOS every lookup under /home goes through the automounter)."""
+    if p not in REAL_ONCE:
+        REAL_ONCE[p] = real(p)
+    return REAL_ONCE[p]
+
+
+def tx_cwds(data: bytes) -> set[str]:
+    out = set()
+    for m in set(TX_CWD_RE.findall(data)):
+        try:
+            v = json.loads(b'"' + m + b'"')
+        except Exception:
+            continue
+        if isinstance(v, str) and v.startswith("/"):
+            out.add(v)
+    return out
+
+
+def load_tx_cache() -> dict:
+    try:
+        d = json.loads((STATE / "transcript-folders.json").read_text())
+        return d["files"] if d.get("version") == TX_CACHE_VERSION else {}
+    except Exception:
+        return {}
+
+
+def save_tx_cache(files: dict):
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        tmp = STATE / "transcript-folders.json.tmp"
+        tmp.write_text(json.dumps({"version": TX_CACHE_VERSION, "files": files}))
+        os.replace(tmp, STATE / "transcript-folders.json")
+    except OSError:
+        pass  # only a speed-up; the next run reads in full
+
+
+def tail_hash(f, upto: int) -> str:
+    """Hash of the 4 KB before `upto`: if they still match, the file only grew after them."""
+    f.seek(max(0, upto - 4096))
+    return hashlib.sha1(f.read(upto - max(0, upto - 4096))).hexdigest()
+
+
+def tx_folders(t: Path, st, cached) -> list:
+    """Folders (cwd) one transcript names, as [inode, mtime_ns, size, read_up_to, tail_hash, folders].
+    Transcripts only grow, so a run reads only the lines added since the last one. The file is read in
+    full again if it was replaced, shrank, or the bytes before the last read point changed."""
+    key = [st.st_ino, st.st_mtime_ns, st.st_size]
+    ok = isinstance(cached, list) and len(cached) == 6
+    if ok and cached[:3] == key:
+        return cached
+    with open(t, "rb") as f:
+        if ok and cached[0] == st.st_ino and 0 < cached[3] <= st.st_size and tail_hash(f, cached[3]) == cached[4]:
+            start, folders = cached[3], set(cached[5])
+        else:
+            start, folders = 0, set()
+        f.seek(start)
+        new = f.read(st.st_size - start)
+        folders |= tx_cwds(new)  # a half-written last line counts too: protects more, never less
+        upto = start + new.rfind(b"\n") + 1  # ...and is read again next time, once complete
+        return key + [upto, tail_hash(f, upto) if upto else "", sorted(folders)]
+
+
 def chat_folders(ctx: Ctx):
     """Folders Claude chats use. Returns (open_paths, archived_cli_ids, source_note)."""
     open_paths: set[str] = set()
@@ -372,8 +443,9 @@ def chat_folders(ctx: Ctx):
     app_known = CLAUDE_APP.exists() and (n_open + n_arch) > 0 and n_bad == 0
     # without app records nothing says a chat is finished, so every transcript protects its folders
     cutoff = time.time() - cfg_int(ctx, "chat_days") * 86400 if app_known else 0
-    cwd_re = re.compile(rb'"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"')
     n_tx = 0
+    cache = load_tx_cache()
+    seen: dict[str, list] = {}
     if CLAUDE_PROJECTS.exists():
         for proj in CLAUDE_PROJECTS.iterdir():
             if not proj.is_dir():
@@ -381,17 +453,16 @@ def chat_folders(ctx: Ctx):
             for t in list(proj.glob("*.jsonl")) + list(proj.glob("*/subagents/*.jsonl")):
                 chat_id = t.stem if t.parent == proj else t.parent.parent.name
                 try:
-                    if t.stat().st_mtime < cutoff or chat_id in archived_cli:
+                    st = t.stat()
+                    if st.st_mtime < cutoff or chat_id in archived_cli:
                         continue
-                    data = t.read_bytes()
+                    entry = tx_folders(t, st, cache.get(str(t)))
                 except OSError:
                     continue
+                seen[str(t)] = entry
                 n_tx += 1
-                for m in set(cwd_re.findall(data)):
-                    try:
-                        open_paths.add(real(json.loads(b'"' + m + b'"')))
-                    except Exception:
-                        pass
+                open_paths.update(real_once(v) for v in entry[5])
+    save_tx_cache(seen)
     note = (f"{n_open} open and {n_arch} archived chats in the Claude app, {n_tx} transcripts"
             if app_known else f"Claude app records missing or unreadable ({n_bad}); all {n_tx} transcripts protect their folders")
     return open_paths, note
@@ -916,18 +987,24 @@ def main() -> int:
     steps = {"caches": step_caches, "xcode": step_xcode_brew, "worktrees": step_worktrees, "commands": step_commands,
              "docker": step_docker, "runs": step_runs, "report": step_report}
     only = [x.strip() for x in os.environ.get("DC_STEPS", "").split(",") if x.strip()]
-    for fn in ([steps[x] for x in only] if only else steps.values()):
+    times = []
+    for name in (only or list(steps)):
         if STOP[0]:
             raise SystemExit(130)
+        t0 = time.monotonic()
         try:
-            fn(ctx)
+            steps[name](ctx)
         except SystemExit:
             raise
         except Exception as ex:
             rc = 1
             say(f"step failed: {type(ex).__name__}: {ex}")
+        took = time.monotonic() - t0
+        times.append(f"{name} {took:.0f}s")
+        say(f"(took {took:.1f}s)")
     end = free_k()
     print()
+    print("Time per step: " + ", ".join(times))
     print(f"Done. Free: {gb(start)} -> {gb(end)}" if apply else f"Preview done. Free: {gb(end)}.")
     print(f"Log: {log}")
     sys.stdout.flush()
