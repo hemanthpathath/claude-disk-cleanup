@@ -74,7 +74,7 @@ report =
 run_dirs =
 
 [commands]
-# Shell commands run after the built-in steps, one per line, from your home folder.
+# Shell commands run right after the worktree step (before Docker), one per line, from your home folder.
 # Use them for tools that clean up after themselves (dev databases, Docker stacks of a dev tool).
 # after_clean runs on Clean up; after_preview on Preview, so give a dry-run form there.
 #   e.g.  after_clean   = cd ~/code/myrepo && mytool gc --yes
@@ -876,8 +876,8 @@ def main() -> int:
     if not apply:
         print("(preview: nothing is changed)")
     rc = 0
-    steps = {"caches": step_caches, "worktrees": step_worktrees, "docker": step_docker,
-             "runs": step_runs, "commands": step_commands, "report": step_report}
+    steps = {"caches": step_caches, "worktrees": step_worktrees, "commands": step_commands,
+             "docker": step_docker, "runs": step_runs, "report": step_report}
     only = [x.strip() for x in os.environ.get("DC_STEPS", "").split(",") if x.strip()]
     for fn in ([steps[x] for x in only] if only else steps.values()):
         if STOP[0]:

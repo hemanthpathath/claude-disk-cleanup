@@ -79,7 +79,8 @@ report =
 run_dirs =
 
 [commands]
-# shell commands run from your home folder after Clean up / after Preview
+# shell commands run from your home folder right after the worktree step,
+# so a tool can clear what it made for worktrees that are now gone
 after_clean =
     cd ~/code/app && mytool gc --yes
 after_preview =
