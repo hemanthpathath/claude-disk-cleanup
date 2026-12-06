@@ -5,6 +5,7 @@ records and transcripts, then checks preview changes nothing and apply removes e
 import datetime as dt
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -45,7 +46,7 @@ def main():
     repo.parent.mkdir(parents=True)
     sh("git", "clone", "-q", str(remote), str(repo))
     (repo / "a.txt").write_text("a\n")
-    (repo / ".gitignore").write_text(".env\nnode_modules/\ndata/\n")
+    (repo / ".gitignore").write_text(".env\nnode_modules/\ndata/\nbuild/\n*.log\n")
     git("add", ".", cwd=repo); git("commit", "-qm", "init", cwd=repo); git("push", "-q", "origin", "HEAD:main", cwd=repo)
     wts = repo / ".claude/worktrees"
 
@@ -75,6 +76,8 @@ def main():
     p = add("cli-chat"); expect["cli-chat"] = "keep"                # only a terminal transcript names it
     p = add("in-use"); expect["in-use"] = "keep"
     p = add("dotenv"); (p / ".env").write_text("SECRET=1\n"); (p / "node_modules").mkdir(); (p / "node_modules/x.js").write_text("x" * 1000); expect["dotenv"] = "remove"
+    p = add("ignored-build"); (p / "build").mkdir(); (p / "build/unique.db").write_text("valuable"); (p / "unique.log").write_text("diagnostic"); expect["ignored-build"] = "remove"
+    p = add("nested-repo"); (p / "build/deeper").mkdir(parents=True); sh("git", "init", "-q", str(p / "build/deeper")); expect["nested-repo"] = "keep"
     p = add("bigdata"); (p / "data").mkdir(); (p / "data/db.bin").write_bytes(os.urandom(60 * 1024 * 1024)); expect["bigdata"] = "keep"
     p = add("skipwt"); git("update-index", "--skip-worktree", "a.txt", cwd=p); (p / "a.txt").write_text("hidden\n"); expect["skipwt"] = "keep"
     p = add("reflog")
@@ -160,13 +163,18 @@ def main():
         dot = [t for t in tgzs if "dotenv" in t.name]
         if not dot or ".env" not in tarfile.open(dot[0]).getnames():
             fails.append(".env was not saved")
-        elif any("node_modules" in n for n in tarfile.open(dot[0]).getnames()):
-            fails.append("node_modules went into the backup")
+        elif not any("node_modules/x.js" == n for n in tarfile.open(dot[0]).getnames()):
+            fails.append("ignored node_modules file was silently omitted from backup")
+        build_backup = [t for t in tgzs if "ignored-build" in t.name]
+        if not build_backup or not {"build/unique.db", "unique.log"} <= set(tarfile.open(build_backup[0]).getnames()):
+            fails.append("unique ignored build/log content was not backed up")
         if not os.path.isdir(wts / "live-lock") or "locked" not in sh("git", "worktree", "list", "--porcelain", cwd=repo):
             fails.append("live lock was released")
     finally:
         holder.kill()
     print("\nFAILED:\n  " + "\n  ".join(fails) if fails else f"\nall {len(expect)} cases passed ({tmp})")
+    if not fails:
+        shutil.rmtree(tmp)
     return 1 if fails else 0
 
 

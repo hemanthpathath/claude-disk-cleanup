@@ -23,6 +23,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var proc: Process?
     var mode = ""
     var started = Date()
+    var freeAtStart: Int64?
     var lastLine = ""
     var timer: Timer?
 
@@ -49,8 +50,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         b.imagePosition = .imageLeading
         if let f = freeBytes() {
             b.title = " " + String(format: "%.0fG", Double(f) / 1_000_000_000)
-            // warn colour below 50 GB
-            b.contentTintColor = f < 50_000_000_000 ? .systemRed : nil
+            b.contentTintColor = f < 50_000_000_000 ? .systemRed : (f < 100_000_000_000 ? .systemOrange : nil)
+            b.toolTip = f < 50_000_000_000 ? "Low disk space: below 50 GB free" :
+                (f < 100_000_000_000 ? "Disk space warning: below 100 GB free" : "Disk Cleanup")
         }
     }
 
@@ -58,6 +60,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.removeAllItems()
         if let f = freeBytes(), let t = totalBytes() {
             m.addItem(disabled("Free: \(gb(f)) of \(gb(t))"))
+            if f < 50_000_000_000 { m.addItem(disabled("Low disk space: below 50 GB free")) }
+            else if f < 100_000_000_000 { m.addItem(disabled("Disk space warning: below 100 GB free")) }
         }
         if proc != nil {
             let mins = Int(Date().timeIntervalSince(started) / 60)
@@ -69,6 +73,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             m.addItem(.separator())
             m.addItem(action("Preview cleanup (changes nothing)", #selector(preview)))
             m.addItem(action("Clean up now…", #selector(apply)))
+            m.addItem(action("Clear recent Go/lint caches…", #selector(clearRecentCaches)))
         }
         m.addItem(.separator())
         let last = action("Show last report", #selector(showLast))
@@ -89,14 +94,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let a = NSAlert()
         a.messageText = "Clean up now?"
         a.informativeText = """
-        Removes worktrees that are clean, have every commit on a remote and were unused for a day \
-        (a backup ref and their small ignored files such as .env are saved first); unused build \
-        caches; Docker leftovers of deleted folders; finished agent run workspaces.
+        Removes Go and lint cache entries no build has used for a few hours (builds just redo \
+        those pieces), old download-cache files, and worktrees that no open chat or program uses, \
+        that are clean, idle for a day and have every commit on a remote. Each worktree is backed \
+        up first. Runs the commands in your settings.
 
-        Never touches: chat transcripts, any folder an open Claude chat or a running program uses, \
-        anything with uncommitted or unpushed work, folders protected in settings.
+        Chat history, databases, Docker volumes, simulator data and agent workspaces are kept.
 
-        Builds may be slower for a while afterwards. Takes a few minutes.
+        Review the report for removed, skipped or failed items. Takes a few minutes.
         """
         a.addButton(withTitle: "Clean up")
         a.addButton(withTitle: "Cancel")
@@ -104,11 +109,34 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if a.runModal() == .alertFirstButtonReturn { run(apply: true) }
     }
 
-    func run(apply: Bool) {
+    @objc func clearRecentCaches() {
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = "Are builds and their launchers paused?"
+        a.informativeText = """
+        Clear recent Go and golangci-lint cache entries only after all Go/lint build and test jobs, \
+        plus every agent, scheduler and other launcher that could start them, are paused. \
+        Keep them paused until cleanup finishes or stops. This app does not pause jobs for you.
+
+        Eligible old download-cache files may also be cleaned. Source worktrees, chat history, \
+        databases, Docker volumes, simulator device data and agent workspaces are preserved. \
+        Later builds and lint checks may need a full rebuild of their caches.
+
+        Current activity checks can still refuse cleanup. Choose Cancel if the paused window is uncertain.
+        """
+        a.addButton(withTitle: "Builds paused — clear caches")
+        a.addButton(withTitle: "Cancel")
+        a.buttons.last?.keyEquivalent = "\u{1b}"
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { run(apply: true, idleCaches: true) }
+    }
+
+    func run(apply: Bool, idleCaches: Bool = false) {
         guard proc == nil else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
-        p.arguments = [script.path] + (apply ? ["--apply"] : [])
+        p.arguments = [script.path] + (apply ? ["--apply"] : []) +
+            (apply && idleCaches ? ["--idle-caches", "--builds-paused"] : [])
         p.currentDirectoryURL = home
         let pipe = Pipe()
         p.standardOutput = pipe
@@ -125,6 +153,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         mode = apply ? "apply" : "preview"
         started = Date()
+        freeAtStart = freeBytes()
         lastLine = ""
         do { try p.run(); proc = p } catch { notify("Disk Cleanup could not start", error.localizedDescription) }
         refreshTitle()
@@ -134,13 +163,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         proc = nil
         refreshTitle()
         let summary = summaryLine()
+        let observed = observedSpaceChange()
         switch status {
-        case 0: notify(apply ? "Clean-up finished" : "Preview ready", summary)
+        case 0: notify(apply ? "Cache cleanup finished" : "Preview ready", apply ? observed : summary)
         case 3: notify("Disk Cleanup", "Another clean-up is already running.")
-        case 15, 130: notify("Disk Cleanup stopped", "Stopped before it finished. Nothing was left half-removed.")
-        default: notify("Disk Cleanup had a problem", "Exit \(status). See the last report.")
+        case 15, 130: notify("Disk Cleanup stopped", "Some cleanup may already have completed. See the report and action journal.")
+        default: notify("Disk Cleanup had a problem", "Some steps may have completed. Exit \(status). See the report and action journal.")
         }
-        if status == 0 { showLast() }
+        if status != 3 && FileManager.default.fileExists(atPath: lastLog.path) { showLast() }
+    }
+
+    func observedSpaceChange() -> String {
+        guard let start = freeAtStart, let end = freeBytes() else { return "See the report for cleanup results." }
+        let delta = Double(end - start) / 1_000_000_000
+        let change = String(format: "%.2f GB", abs(delta))
+        return "Observed free space \(delta >= 0 ? "increased" : "decreased") by \(change). Other apps may also be writing. See the report for results."
     }
 
     func summaryLine() -> String {

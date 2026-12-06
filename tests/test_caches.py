@@ -1,140 +1,193 @@
 #!/usr/bin/env python3
-"""Test of the build-cache step on a throwaway home folder. Run: python3 tests/test_caches.py
-Checks: a cache a running program uses is skipped in preview and apply alike; caches under the
-cache_wipe_min_gb limit are kept; bigger ones are wiped; Go cache entries are removed only if still
-unused right before deletion. Real caches are never touched (only DC_HOME and a fake GOCACHE)."""
+"""Cache safeguards against active builds, replaced files and unexpected cache content.
+All files live under a temporary fake home. Activity checks are mocked, never bypassed in production.
+"""
 import importlib.util
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
+import unittest
+from unittest.mock import patch
 
-TOOL = Path(__file__).resolve().parent.parent / "bin/disk_cleanup.py"
-PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
-MB = 1024 * 1024
+TOOL = Path(__file__).resolve().parent.parent / 'bin/disk_cleanup.py'
+TMP = Path(tempfile.mkdtemp(prefix='dc-cache-test-')).resolve()
+os.environ['DC_HOME'] = str(TMP)
+spec = importlib.util.spec_from_file_location('dc', TOOL)
+dc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dc)
 
+class CacheTests(unittest.TestCase):
+    def setUp(self):
+        self.root = TMP / self.id().split('.')[-1]
+        self.root.mkdir()
+        self.ctx = dc.Ctx(True)
+        self.ctx.options.builds_paused = True
 
-def fill(d: Path, mb: int):
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "blob").write_bytes(os.urandom(mb * MB))
+    def file(self, name='ab' + '1'*62 + '-a'):
+        p = self.root / 'ab' / name
+        p.parent.mkdir(exist_ok=True)
+        p.write_bytes(b'x'*100)
+        return p
 
+    def test_go_cache_age_floor_cleans_while_go_programs_run(self):
+        root=TMP/'gohome'/'go-build'; (root/'ab').mkdir(parents=True); (root/'README').write_text('x')
+        old=root/'ab'/('ab'+'1'*62+'-a'); old.write_bytes(b'x'*100)
+        fresh=root/'ab'/('ab'+'2'*62+'-d'); fresh.write_bytes(b'x'*100)
+        self.ctx.cfg.set('paths','never','')
+        self.ctx.cfg.set('limits','go_idle_hours','1')   # below the 2-hour minimum: 2 applies
+        def aged(path, hours):
+            # ctime cannot be set; shift the clock forward instead of moving file times back
+            return time.time()+hours*3600
+        busy=RuntimeError('go running')
+        go=subprocess.CompletedProcess([],0,str(root)+'\n','')
+        with patch.object(dc,'have',return_value=True), patch.object(dc,'run',return_value=go), \
+             patch.object(dc,'ensure_idle',side_effect=busy), patch.object(dc,'HOME',TMP/'gohome'):
+            # 90 minutes later: under the floor, nothing goes
+            with patch.object(dc.time,'time',return_value=aged(old,1.5)):
+                dc.step_caches(self.ctx)
+            self.assertTrue(old.exists())
+            # touch 'fresh' as a build would, then 2.5 hours later only 'old' is past the floor
+            with patch.object(dc.time,'time',return_value=aged(old,2.5)):
+                os.utime(fresh,(time.time()+2*3600,)*2)
+                dc.step_caches(self.ctx)
+            self.assertFalse(old.exists(), 'an entry unused past the floor must go even while Go runs')
+            self.assertTrue(fresh.exists())
+            # the recent-entry reset still needs idle builds
+            self.ctx.options.idle_caches=True
+            with patch.object(dc.time,'time',return_value=aged(old,5)):
+                dc.step_caches(self.ctx)
+            self.assertTrue(fresh.exists(), 'idle reset must refuse while builds run')
 
-def main():
-    fails = []
-    tmp = Path(tempfile.mkdtemp(prefix="dc-cache-test-")).resolve()
-    home = tmp / "home"
-    (home / ".config/disk-cleanup").mkdir(parents=True)
-    big1, big2 = home / "big1", home / "big2"
-    fill(big1, 2); fill(big2, 2)
-    (home / ".config/disk-cleanup/config.ini").write_text(
-        f"[limits]\ncache_wipe_min_gb = 0.02\n[paths]\nreport =\n    {big1}\n    {big2}\n")  # limit about 20 MB
-    os.environ["DC_HOME"] = str(home)  # before the import below: state and settings go to the fake home
-    pip = home / "Library/Caches/pip"
-    yarn = home / "Library/Caches/Yarn"
-    npm = home / ".npm/_cacache"
-    fill(pip, 30)    # over the limit: wiped
-    fill(yarn, 12)   # over the 10 MB floor, under the limit: kept
-    fill(npm, 30)    # over the limit but a program is using it: kept
-    holder = subprocess.Popen(["sleep", "300"], cwd=npm)
+    def test_container_mount_ancestor_protects_child_without_overblocking_process_cwd(self):
+        parent=dc.norm(str(self.root))
+        child=str(self.root/'child')
+        self.assertFalse(dc.path_busy(child,dc.InUsePaths({parent})))
+        self.assertTrue(dc.path_busy(child,dc.InUsePaths({parent},{parent})))
 
-    # unit check: an entry used after the scan survives; a still-old one goes
-    spec = importlib.util.spec_from_file_location("dc", TOOL)
-    dc = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(dc)
-    old, used = tmp / "old-entry", tmp / "used-entry"
-    for f in (old, used):
-        f.write_bytes(b"x" * 100)
-        os.utime(f, (time.time() - 7 * 3600,) * 2)
-    os.utime(used, None)  # a build touched it after the scan
-    if dc.remove_if_still_old(str(used), 6 * 60) is not None or not used.exists():
-        fails.append("Go: an entry used since the scan was deleted")
-    if dc.remove_if_still_old(str(old), 6 * 60) != 100 or old.exists():
-        fails.append("Go: a still-unused entry was not deleted")
+    def test_container_listing_error_fails_closed(self):
+        listing=''.join('n/tmp/open'+str(i)+'\n' for i in range(11))
+        results=[subprocess.CompletedProcess([],0,listing,''), subprocess.CompletedProcess([],0,'info',''),subprocess.CompletedProcess([],1,'','denied')]
+        with patch.object(dc,'have',return_value=True),patch.object(dc,'run',side_effect=results):
+            with self.assertRaises(RuntimeError):dc.in_use_paths()
 
-    # Go cache: one walk finds the old entries and the total, matching du
-    gc = tmp / "gc-unit"
-    (gc / "ab").mkdir(parents=True)
-    (gc / "README").write_text("r" * 5000)
-    for name, age_h in (("old", 10), ("new", 1)):
-        f = gc / "ab" / name
-        f.write_bytes(os.urandom(300_000))
-        os.utime(f, (time.time() - age_h * 3600,) * 2)
-    old_list, total_k = dc.go_cache_scan(gc, 6 * 60)
-    if [Path(p).name for p, _ in old_list] != ["old"]:
-        fails.append(f"Go scan picked {old_list}, want only the old entry")
-    du = int(subprocess.run(["du", "-sk", str(gc)], capture_output=True, text=True).stdout.split()[0])
-    if abs(du - total_k) > 16:
-        fails.append(f"Go scan total {total_k} KB differs from du {du} KB")
+    def test_nested_never_glob_and_mount_detection(self):
+        keep=self.root/'keep';keep.mkdir()
+        self.ctx.cfg.set('paths','never',str(self.root/'*'))
+        self.assertTrue(dc.path_protected(self.ctx,self.root))
+        with patch.object(dc,'run',return_value=subprocess.CompletedProcess([],0,'disk on '+str(keep)+' (apfs, local)\n','')):
+            self.assertTrue(dc.nested_mount(str(self.root)))
 
-    # report: sizes measured once, reused for a day, measured again when older or the file is damaged
-    calls = []
-    real_du = dc.du_k
-    dc.du_k = lambda *p: calls.append(p) or real_du(*p)
-    ctx = dc.Ctx(False)
-    sizes = dc.STATE / "report-sizes.json"
+    def test_recent_age_prune_keeps_file_even_with_old_mtime(self):
+        p = self.file()
+        os.utime(p, (time.time()-48*3600,)*2)
+        # ctime remains recent: a copied/restored cache must not appear idle.
+        self.assertEqual(dc.go_cache_scan(self.root, 25*60)[0], [])
+        self.assertIsNone(dc.remove_if_still_old(str(p),25*60))
 
-    def report_calls():
-        calls.clear(); dc.step_report(ctx); return len(calls)
-    if report_calls() != 2:
-        fails.append("report: first run did not measure both folders")
-    if report_calls() != 0:
-        fails.append("report: sizes from minutes ago were measured again")
-    d = json.loads(sizes.read_text()); d[str(big1)][1] -= 25 * 3600; sizes.write_text(json.dumps(d))
-    if report_calls() != 1:
-        fails.append("report: a size older than a day was not measured again")
-    sizes.write_text("{broken")
-    if report_calls() != 2:
-        fails.append("report: a damaged sizes file was not ignored")
-    dc.du_k = real_du
+    def test_idle_scan_only_recognizes_cache_hash_files(self):
+        p = self.file()
+        self.file('unknown.db')
+        link = self.root/'ab'/('ab'+'2'*62+'-d')
+        link.symlink_to(p)
+        hard = self.root/'ab'/('ab'+'3'*62+'-a')
+        os.link(p, hard)
+        nested = self.root/'fuzz'; nested.mkdir(); (nested/'valuable').write_text('keep')
+        self.assertEqual(dc.go_cache_scan(self.root,0)[0], []) # link count >1 keeps original too
+        hard.unlink()
+        entries,_=dc.go_cache_scan(self.root,0)
+        self.assertEqual([x[0] for x in entries],[str(p)])
 
-    env = {**os.environ, "DC_HOME": str(home), "DC_STEPS": "caches"}
-    gocache = None
-    if shutil.which("go"):
-        gocache = tmp / "gocache"
-        (gocache / "ab").mkdir(parents=True)
-        (gocache / "README").write_text("go cache\n")
-        for name, age_h in (("old-a", 10), ("fresh-b", 1)):
-            f = gocache / "ab" / name
-            f.write_bytes(b"y" * 1000)
-            os.utime(f, (time.time() - age_h * 3600,) * 2)
-        env["GOCACHE"] = str(gocache)
-    try:
-        prev = subprocess.run([PY, str(TOOL)], env=env, capture_output=True, text=True).stdout
-        print(prev)
-        if "npm download cache: in use" not in prev:
-            fails.append("preview did not report the in-use npm cache as skipped")
-        if "Yarn cache" not in prev or "kept (wiped only above" not in prev:
-            fails.append("preview did not report the small Yarn cache as kept")
-        if not (pip.exists() and yarn.exists() and npm.exists()):
-            fails.append("preview changed something")
-        out = subprocess.run([PY, str(TOOL), "--apply"], env=env, capture_output=True, text=True).stdout
-        print(out)
-        if pip.exists():
-            fails.append("pip cache over the limit was not wiped")
-        if not (yarn / "blob").exists():
-            fails.append("Yarn cache under the limit was wiped")
-        if not (npm / "blob").exists():
-            fails.append("npm cache in use by a program was wiped")
-        if gocache:
-            if (gocache / "ab/old-a").exists():
-                fails.append("Go: old entry was not removed")
-            if not (gocache / "ab/fresh-b").exists() or not (gocache / "README").exists():
-                fails.append("Go: a recent entry or the README was removed")
-        else:
-            print("(go not installed: end-to-end Go check skipped)")
-    finally:
-        holder.kill()
-    if fails:
-        print("\nFAILED:\n  " + "\n  ".join(fails) + f"\n(files kept for a look: {tmp})")
-    else:
-        shutil.rmtree(tmp, ignore_errors=True)
-        print("\nall cache checks passed")
-    return 1 if fails else 0
+    def test_activity_change_aborts_and_journals_partial_removal(self):
+        a=self.file(); b=self.file('ab'+'2'*62+'-d')
+        entries=[(str(a),a.stat().st_size),(str(b),b.stat().st_size)]
+        # First check is idle, second check before deletion catches a newly started build.
+        with patch.object(dc,'ensure_idle',side_effect=[None,RuntimeError('new build')]):
+            with self.assertRaises(RuntimeError): dc.clean_files(self.ctx,self.root,entries)
+        self.assertTrue(a.exists());self.assertTrue(b.exists())
+        with patch.object(dc,'ensure_idle',return_value=None):
+            dc.clean_files(self.ctx,self.root,entries)
+        self.assertFalse(a.exists());self.assertFalse(b.exists())
+        journal=dc.STATE/(self.ctx.run_id+'-actions.jsonl')
+        self.assertEqual([json.loads(x)['status'] for x in journal.read_text().splitlines()], ['intent','removed','intent','removed'])
 
+    def test_replaced_and_symlinked_files_survive(self):
+        p=self.file(); identity=dc.file_identity(p.stat()); p.unlink();p.write_bytes(b'new')
+        self.assertIsNone(dc.remove_if_still_old(str(p),0,identity))
+        p.unlink();target=self.root/'unique';target.write_text('keep');p.symlink_to(target)
+        self.assertIsNone(dc.remove_if_still_old(str(p),0))
+        self.assertEqual(target.read_text(),'keep')
 
-if __name__ == "__main__":
-    sys.exit(main())
+    def test_unrelated_node_does_not_block_go_but_go_build_does(self):
+        commands=subprocess.CompletedProcess([],0,'123 /runtime/node\n124 /tools/go\n','')
+        arguments=subprocess.CompletedProcess([],0,'123 node unrelated-server.js\n124 go test ./...\n','')
+        with patch.object(dc,'run',side_effect=[commands,arguments]):
+            self.assertEqual(dc.process_activity({'go','compile','link'}), ['go'])
+        commands=subprocess.CompletedProcess([],0,'123 /runtime/node\n','')
+        with patch.object(dc,'run',side_effect=[commands,arguments]):
+            self.assertEqual(dc.process_activity({'go','compile','link'}), [])
+
+    def test_python_and_absolute_uv_package_launchers_are_active(self):
+        for command, argv in [('/python/Python','/python/Python -m pip install pkg'),
+                              ('/bin/python3.12','/bin/python3.12 /bin/pip3 install pkg'),
+                              ('/opt/homebrew/bin/uv','/opt/homebrew/bin/uv pip install pkg'),
+                              ('/opt/homebrew/bin/uv','/opt/homebrew/bin/uv --directory /project sync')]:
+            commands=subprocess.CompletedProcess([],0,'123 '+command+'\n','')
+            arguments=subprocess.CompletedProcess([],0,'123 '+argv+'\n','')
+            with patch.object(dc,'run',side_effect=[commands,arguments]):
+                self.assertTrue(dc.process_activity({'pip','pip3'}))
+
+    def test_interrupted_unlink_leaves_durable_intent(self):
+        p=self.file()
+        with patch.object(dc,'ensure_idle',return_value=None), patch.object(dc,'remove_if_still_old',side_effect=SystemExit(130)):
+            with self.assertRaises(SystemExit):dc.clean_files(self.ctx,self.root,[(str(p),100)])
+        journal=dc.STATE/(self.ctx.run_id+'-actions.jsonl')
+        self.assertEqual(json.loads(journal.read_text())['status'],'intent')
+
+    def test_process_activity_fails_closed(self):
+        with patch.object(dc,'run',return_value=subprocess.CompletedProcess([],1,'','denied')):
+            with self.assertRaises(RuntimeError):dc.process_activity()
+        with patch.object(dc,'run',return_value=subprocess.CompletedProcess([],0,'123 /usr/bin/node\n','')):
+            self.assertEqual(dc.process_activity(),['node'])
+
+    def test_nested_never_protects_parent(self):
+        self.ctx.cfg.set('paths','never',str(self.root/'keep'))
+        self.assertTrue(dc.path_protected(self.ctx,self.root))
+
+    def test_idle_mode_requires_coordinated_pause_and_unknown_flags_fail(self):
+        for args in [['--idle-caches'],['--wrong-flag']]:
+            result=subprocess.run([sys.executable,str(TOOL),*args],env={**os.environ,'DC_HOME':str(TMP)},capture_output=True,text=True)
+            self.assertEqual(result.returncode,2)
+
+    def test_configured_commands_run_docker_and_runs_report_only(self):
+        with patch.object(dc,'run',side_effect=AssertionError('no command allowed')):
+            dc.step_docker(self.ctx);dc.step_runs(self.ctx)
+        self.ctx.cfg.set('commands','after_clean','touch '+str(self.root/'ran'))
+        dc.step_commands(self.ctx)
+        self.assertTrue((self.root/'ran').exists(), 'a command in settings runs on Clean up')
+        self.ctx.apply=False
+        self.ctx.cfg.set('commands','after_preview','')
+        dc.step_commands(self.ctx)
+
+    def test_report_free_drop_and_manual_refresh_invalidate_sizes(self):
+        path=self.root/'report';path.mkdir();(path/'file').write_bytes(b'x'*100)
+        self.ctx.cfg.set('paths','report',str(path))
+        calls=[]
+        with patch.object(dc,'du_k',side_effect=lambda *p:calls.append(p) or 1),patch.object(dc,'free_k',return_value=30*1024*1024):
+            dc.step_report(self.ctx); self.assertIn((path,),calls)
+            calls.clear();dc.step_report(self.ctx);self.assertEqual(calls,[])
+            self.ctx.options.refresh_report=True;dc.step_report(self.ctx);self.assertIn((path,),calls)
+        self.ctx.options.refresh_report=False;calls.clear()
+        for free in [25,20]:
+            with patch.object(dc,'du_k',side_effect=lambda *p:calls.append(p) or 1),patch.object(dc,'free_k',return_value=free*1024*1024):
+                dc.step_report(self.ctx);self.assertEqual(calls,[])
+        with patch.object(dc,'du_k',side_effect=lambda *p:calls.append(p) or 1),patch.object(dc,'free_k',return_value=15*1024*1024):
+            dc.step_report(self.ctx);self.assertIn((path,),calls)
+
+if __name__=='__main__':
+    try:unittest.main()
+    finally:shutil.rmtree(TMP)

@@ -12,15 +12,20 @@ Settings: ~/.config/disk-cleanup/config.ini (written on first run).
 """
 from __future__ import annotations
 
+import argparse
 import configparser
 import datetime as dt
 import fcntl
 import fnmatch
+import glob
 import json
 import os
 import re
 import shutil
+import shlex
 import signal
+import stat
+import uuid
 import subprocess
 import sys
 import tarfile
@@ -48,12 +53,12 @@ DEFAULT_CONFIG = """\
 chat_days = 14
 # A worktree must have had no git activity and no top-level change for this long.
 idle_hours = 24
-# Go build cache entries unused this long are removed (Go refreshes used entries hourly).
-go_idle_hours = 6
-# Agent run workspaces and Xcode build products older than this are removed.
+# Go and golangci-lint cache entries unused this many hours are removed (minimum 2).
+# Go refreshes an entry's time when it is used and its time is over an hour old, so an entry
+# older than this has not been used by any build since; a removed entry only means a rebuild.
+go_idle_hours = 3
+# Legacy settings retained for compatibility; run/Xcode/Docker data is report-only.
 run_days = 14
-# The golangci-lint, npm, pip and Yarn caches are wiped whole only when bigger than this, so builds
-# do not start cold every time for little space.
 cache_wipe_min_gb = 5
 # Ignored files (like .env) larger than this in total keep a worktree, rather than being lost.
 ignored_backup_mb = 50
@@ -72,26 +77,24 @@ never =
 repos =
 # Big folders to list at the end of the report for you to decide on (never removed).
 report =
-# Agent run folders: <dir>/<run>/workspace is removed when old and finished.
+# Agent run folders are report-only; finished runs may contain unique output.
 #   e.g.  ~/.local/share/my-agent/runs
 run_dirs =
+# Exact generated-output paths inside retained worktrees to measure, never delete automatically.
+# e.g. ~/code/app/workspace-1/apps/web/.next
+generated_outputs =
 
 [commands]
 # Shell commands run right after the worktree step (before Docker), one per line, from your home folder.
 # Use them for tools that clean up after themselves (dev databases, Docker stacks of a dev tool).
-# after_clean runs on Clean up; after_preview on Preview, so give a dry-run form there.
+# Both hooks are disabled unless --run-hooks is explicitly passed. They bypass app safety guards.
+# Never use database/volume deletion hooks without a separate reviewed plan.
 #   e.g.  after_clean   = cd ~/code/myrepo && mytool gc --yes
 #         after_preview = cd ~/code/myrepo && mytool gc --dry-run
 after_clean =
 after_preview =
 """
 
-HEAVY_IGNORED = {
-    "node_modules", ".next", "dist", "build", "out", "target", ".turbo", ".cache", "coverage", ".venv", "venv",
-    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle", "DerivedData", ".parcel-cache",
-    ".svelte-kit", ".nuxt", ".expo", ".dart_tool", "Pods", ".pnpm-store", "test-results", "playwright-report",
-    ".vercel", ".output", "storybook-static", ".eslintcache", ".tsbuildinfo", "bin", "obj",
-}
 APP_WORKTREES: set[str] = set()
 STOP = [False]
 CRITICAL = [False]
@@ -109,11 +112,27 @@ IN_PROGRESS = ["MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD",
 
 # ----------------------------------------------------------------------------- helpers
 class Ctx:
-    def __init__(self, apply: bool):
+    def __init__(self, apply: bool, options=None):
         self.apply = apply
         self.cfg = load_config()
         self.today = dt.date.today().isoformat()
         self.removed_k = 0
+        self.options = options or argparse.Namespace(retire_worktrees=False, docker_cleanup=False,
+            run_hooks=False, idle_caches=False, builds_paused=False, refresh_report=False)
+        self.errors = 0
+        self.run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+
+    def record(self, path, status, **details):
+        STATE.mkdir(parents=True, exist_ok=True)
+        with (STATE / (self.run_id + "-actions.jsonl")).open("a") as f:
+            f.write(json.dumps(dict(path=str(path), status=status, **details)) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def fail(self, path, message):
+        self.errors += 1
+        self.record(path, "error", message=message)
+        say(f"failed {tilde(str(path))}: {message}")
 
 
 def load_config() -> configparser.ConfigParser:
@@ -200,7 +219,7 @@ def du_k(*paths) -> int:
 
 
 def gb(k: int) -> str:
-    return f"{k / 1048576:.1f} GB"
+    return f"{k / 1048576:.1f} GiB"
 
 
 def free_k() -> int:
@@ -222,123 +241,238 @@ def tilde(p: str) -> str:
 
 
 # ----------------------------------------------------------------------------- caches
+GO_ENTRY = re.compile(r"[0-9a-f]{64}-[ad]")
+BUILD_TOOLS = {"go", "compile", "link", "golangci-lint", "golangci-lint-v2", "gopls",
+               "xcodebuild", "XCBBuildService", "swift-frontend", "clang", "clang++", "make", "ninja",
+               "npm", "pnpm", "yarn", "pip", "pip3", "uv", "brew", "node", "dart", "flutter",
+               "cargo", "rustc", "gradle", "java", "turbo", "next"}
+
+
+def process_activity(tools=None) -> list[str]:
+    """Inspect command names and known package-manager launchers; never print argv."""
+    tools = BUILD_TOOLS if tools is None else tools
+    result = run(["ps", "-axo", "pid=,comm="], timeout=30)
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError("cannot inspect running build processes")
+    arguments = run(["ps", "-axo", "pid=,args="], timeout=30)
+    if arguments.returncode:
+        raise RuntimeError("cannot inspect package-manager arguments")
+    argv_by_pid = {}
+    for line in arguments.stdout.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) == 2 and fields[0].isdigit():
+            argv_by_pid[int(fields[0])] = fields[1]
+    found = []
+    for line in result.stdout.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) < 2 or not fields[0].isdigit():
+            raise RuntimeError("cannot parse running build processes")
+        if int(fields[0]) == os.getpid():
+            continue
+        name = Path(fields[1]).name
+        argv = argv_by_pid.get(int(fields[0]), "")
+        python = re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", name, re.IGNORECASE) is not None
+        if (name in {"node", "uv"} or python) and not argv:
+            raise RuntimeError("process changed while inspecting package-manager activity")
+        try:
+            tokens = shlex.split(argv)
+        except ValueError:
+            if name in {"node", "uv"} or python:
+                raise RuntimeError("cannot parse package-manager process arguments")
+            tokens = []
+        if name in tools:
+            found.append(name)
+        elif name == "node":
+            for manager in tools & {"npm", "pnpm", "yarn"}:
+                if re.search(r"(?:^|[/ ])" + manager + r"(?:\.c?js|[-/]cli\.js|[ /]|$)", argv):
+                    found.append(manager)
+        elif name == "uv" and "pip" in tools and any(t in {"pip", "sync", "add", "remove", "lock"} for t in tokens[1:]):
+            found.append("uv package operation")
+        elif python and "pip" in tools:
+            module = any(tokens[i:i+2] == ["-m", "pip"] for i in range(len(tokens)-1))
+            script = any(re.fullmatch(r"pip(?:[0-9]+(?:\.[0-9]+)*)?", Path(t).name) for t in tokens[1:])
+            if module or script:
+                found.append("pip via Python")
+    return sorted(set(found))
+
+
+def cache_tools(root: Path):
+    if root.name in {"go-build", "golangci-lint"} or (root / "README").is_file():
+        return {"go", "compile", "link", "golangci-lint", "golangci-lint-v2", "gopls"}
+    if "pip" in root.parts:
+        return {"pip", "pip3"}
+    return {"npm", "pnpm", "yarn"}
+
+
+def path_protected(ctx: Ctx, path: Path) -> bool:
+    """Protect ancestors too: deleting a parent must not erase a nested never path."""
+    roots = [Path(real(x)) for pattern in cfg_paths(ctx, "never")
+             for x in (glob.glob(pattern) or [pattern])]
+    p = norm(str(path))
+    return any(inside(p, norm(str(r))) or inside(norm(str(r)), p) for r in roots)
+
+
+def root_has_alias(path: Path):
+    return any(p.is_symlink() for p in [path, *path.parents])
+
+
+def ensure_idle(path: Path, tools=None):
+    if root_has_alias(path):
+        raise RuntimeError("cache root contains a symlink")
+    active = process_activity(cache_tools(path) if tools is None else tools)
+    if active:
+        raise RuntimeError("build/package processes active: " + ", ".join(active))
+    busy = in_use_paths()
+    pn = norm(str(path))
+    if path_busy(str(path), busy):
+        raise RuntimeError("a running program or container uses this folder")
+
+
+def file_identity(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def go_cache_scan(root: Path, minutes: int) -> tuple[list[tuple[str, int]], int]:
-    """One walk of the Go build cache: entries unused for `minutes` (path, bytes), and the whole
-    cache's disk use in KB (counted as du does), so the cache is not walked a second time."""
     cutoff = time.time() - minutes * 60
     old, used = [], 0
-    for dirpath, _, files in os.walk(root):
-        for f in files:
-            p = os.path.join(dirpath, f)
+    device = root.stat().st_dev
+    for directory in root.iterdir():
+        if directory.is_symlink() or not directory.is_dir() or directory.stat().st_dev != device or not re.fullmatch(r"[0-9a-f]{2}", directory.name):
+            continue
+        for p in directory.iterdir():
             try:
-                st = os.lstat(p)
-            except OSError:
+                st = p.lstat()
+            except FileNotFoundError:
+                continue
+            if st.st_dev != device:
                 continue
             used += st.st_blocks * 512
-            if dirpath != str(root) and st.st_mtime < cutoff:  # README/trim.txt sit at the top
-                old.append((p, st.st_size))
+            if (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and GO_ENTRY.fullmatch(p.name)
+                    and p.name.startswith(directory.name) and max(st.st_mtime, st.st_ctime) < cutoff):
+                old.append((str(p), st.st_blocks * 512))
     return old, used // 1024
 
 
-def remove_if_still_old(p: str, minutes: int) -> int | None:
-    """Delete a cache file only if it is still unused for `minutes` right now (Go touches entries
-    it uses), so a build that picked it up after the scan keeps it. Returns bytes freed, None if kept."""
-    try:
-        st = os.lstat(p)
-        if st.st_mtime >= time.time() - minutes * 60:
-            return None
-        os.remove(p)
-        return st.st_size
-    except OSError:
+def remove_if_still_old(p: str, minutes: int, expected=None) -> int | None:
+    path = Path(p)
+    st = path.lstat()
+    if (path.is_symlink() or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+            or max(st.st_mtime, st.st_ctime) >= time.time() - minutes * 60
+            or (expected is not None and file_identity(st) != expected)):
         return None
+    path.unlink()
+    return st.st_blocks * 512
+
+
+def clean_files(ctx, root, entries, minutes=0, gate=True):
+    """Exact regular-file cleanup. Recheck activity before each bounded batch and identity per file."""
+    snapshots = []
+    device = root.stat().st_dev
+    for p, _ in entries:
+        try:
+            st = Path(p).lstat()
+            if st.st_dev == device:
+                snapshots.append((Path(p), file_identity(st)))
+        except FileNotFoundError:
+            continue
+    if gate:
+        ensure_idle(root)
+    for i, (p, identity) in enumerate(snapshots):
+        if STOP[0]:
+            raise SystemExit(130)
+        if gate and i % 100 == 0:
+            ensure_idle(root)
+        try:
+            if p.resolve() != p or path_protected(ctx, p):
+                continue
+            ctx.record(p, "intent", identity=identity)
+            n = remove_if_still_old(str(p), minutes, identity)
+            if n is not None:
+                ctx.removed_k += n // 1024
+                ctx.record(p, "removed", allocated_bytes=n)
+            else:
+                ctx.record(p, "kept", reason="identity/age changed")
+        except FileNotFoundError:
+            ctx.record(p, "kept", reason="disappeared concurrently")
+        except OSError as ex:
+            ctx.fail(p, str(ex))
 
 
 def step_caches(ctx: Ctx):
-    step(f"Build caches")
-    never = [real(p) for p in cfg_paths(ctx, "never")]
-    # Go: only entries unused for go_idle_hours, so builds running now keep what they use
+    step("Verified build and download caches")
     gocache = run(["go", "env", "GOCACHE"]).stdout.strip() if have("go") else ""
-    if gocache and (Path(gocache) / "README").exists() and not under(real(gocache), never):
-        mins = cfg_int(ctx, "go_idle_hours") * 60
-        old, total_k = go_cache_scan(Path(gocache), mins)
-        k = sum(s for _, s in old) // 1024
-        say(f"Go build cache: {gb(k)} unused for {mins // 60}h+, of {gb(total_k)}")
+    roots = [("Go build cache", Path(gocache))] if gocache else []
+    roots.append(("golangci-lint cache", HOME / "Library/Caches/golangci-lint"))
+    for name, root in roots:
+        if not root.is_dir() or root_has_alias(root) or not (root / "README").is_file() or path_protected(ctx, root):
+            continue
+        minutes = 0 if ctx.options.idle_caches else max(2, cfg_int(ctx, "go_idle_hours")) * 60
+        entries, total = go_cache_scan(root, minutes)
+        say(f"{name}: {gb(sum(n for _, n in entries)//1024)} unused for {minutes // 60}h+ of {gb(total)}")
+        # Go trims its own cache while other builds run, and a missing entry is just a cache miss, so
+        # removing entries past the age floor needs no 'is any Go program running' gate. Only the
+        # recent-entry reset (--idle-caches) needs builds to be idle.
+        if ctx.options.idle_caches:
+            try:
+                ensure_idle(root)
+            except RuntimeError as ex:
+                say(f"{name}: kept ({ex})")
+                continue
         if ctx.apply:
-            freed = skipped = 0
-            for p, _ in old:
-                n = remove_if_still_old(p, mins)
-                if n is None:
-                    skipped += 1
-                else:
-                    freed += n
-            if skipped:
-                say(f"  {skipped} entries were used by a build since the scan and were kept")
-            ctx.removed_k += freed // 1024
-    simple = [
-        ("golangci-lint cache", HOME / "Library/Caches/golangci-lint"),
-        ("npm download cache", HOME / ".npm/_cacache"),
-        ("pip cache", HOME / "Library/Caches/pip"),
-        ("Yarn cache", HOME / "Library/Caches/Yarn"),
-    ]
-    try:
-        busy = in_use_paths()  # in preview too, so preview promises only what apply will do
-    except RuntimeError as ex:
-        say(f"{ex}; the caches below are left alone")
-        simple = []
-    min_gb = cfg_float(ctx, "cache_wipe_min_gb")
-    for name, p in simple:
-        if not p.exists() or under(real(p), never):
+            clean_files(ctx, root, entries, minutes, gate=ctx.options.idle_caches)
+    # Registry metadata and HTTP downloads are disposable; installed packages and unknown cache data are not.
+    for name, root in [("pnpm registry metadata", HOME / "Library/Caches/pnpm/metadata-v1.3"),
+                       ("pip HTTP downloads", HOME / "Library/Caches/pip/http-v2"),
+                       ("npm downloaded content", HOME / ".npm/_cacache/content-v2")]:
+        if not root.is_dir() or root_has_alias(root) or path_protected(ctx, root):
             continue
-        if any(inside(b, norm(str(p))) for b in busy):
-            say(f"{name}: in use by a running program, skipped")
+        entries = []
+        device = root.stat().st_dev
+        for base, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if not Path(base, d).is_symlink() and Path(base, d).stat().st_dev == device]
+            for filename in files:
+                p = Path(base, filename)
+                try:
+                    st = p.lstat()
+                except FileNotFoundError:
+                    continue
+                if st.st_dev != device or not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or max(st.st_mtime, st.st_ctime) >= time.time()-7*86400:
+                    continue
+                if name.startswith("pnpm"):
+                    if p.suffix != ".json":
+                        continue
+                    try:
+                        data = json.loads(p.read_text())
+                        if not isinstance(data, dict) or not {"name", "versions", "dist-tags"} <= data.keys():
+                            continue
+                    except (ValueError, OSError):
+                        continue
+                elif name.startswith("pip") and not re.fullmatch(r"[0-9a-f]{56}(\.body)?", filename):
+                    continue
+                elif name.startswith("npm") and not re.fullmatch(r"[0-9a-f]+", filename):
+                    continue
+                entries.append((str(p), st.st_blocks*512))
+        say(f"{name}: {len(entries)} old files, {gb(sum(n for _,n in entries)//1024)}")
+        try:
+            ensure_idle(root)
+        except RuntimeError as ex:
+            say(f"kept ({ex})")
             continue
-        k = du_k(p)
-        if k < 10240:
-            continue
-        if k < min_gb * 1024 * 1024:
-            say(f"{name}: {gb(k)}, kept (wiped only above {min_gb:g} GB, cache_wipe_min_gb in settings)")
-            continue
-        say(f"{name}: {gb(k)}")
         if ctx.apply:
-            if name.startswith("golangci") and have("golangci-lint"):
-                run(["golangci-lint", "cache", "clean"])
-            else:
-                shutil.rmtree(p, ignore_errors=True)
-            ctx.removed_k += k
+            clean_files(ctx, root, entries, 7*24*60)
 
 
 def step_xcode_brew(ctx: Ctx):
-    step("Xcode build products, unavailable simulators, Homebrew downloads")
-    never = [real(p) for p in cfg_paths(ctx, "never")]
+    step("Xcode and Homebrew (report only)")
+    # Parent mtimes do not establish inactivity; simulator devices may contain unique databases.
     dd = HOME / "Library/Developer/Xcode/DerivedData"
-    if dd.exists() and not under(real(dd), never):
-        cutoff = time.time() - cfg_int(ctx, "run_days") * 86400
-        old = [p for p in dd.iterdir() if p.is_dir() and p.stat().st_mtime < cutoff]
-        if old:
-            k = du_k(*old)
-            say(f"Xcode build products untouched {cfg_int(ctx, 'run_days')} days: {len(old)} projects, {gb(k)}")
-            if ctx.apply:
-                for p in old:
-                    shutil.rmtree(p, ignore_errors=True)
-                ctx.removed_k += k
-    if ctx.apply and have("xcrun"):
-        run(["xcrun", "simctl", "delete", "unavailable"])
+    if dd.exists():
+        say(f"DerivedData: {gb(du_k(dd))}; retained. Use an exact reviewed path in an idle build window.")
+    say("Simulator devices and runtime images are retained, including unavailable devices.")
     if have("brew"):
-        bc = run(["brew", "--cache"], timeout=60).stdout.strip()
-        if bc and os.path.isdir(bc) and not under(real(bc), never):
-            cutoff = time.time() - cfg_int(ctx, "run_days") * 86400
-            old = [p for p, _ in ((q, 0) for q in Path(bc).rglob("*")) if p.is_file() and not p.is_symlink()
-                   and p.stat().st_mtime < cutoff]
-            k = sum(p.stat().st_size for p in old) // 1024
-            if k > 10240:
-                say(f"Homebrew downloads older than {cfg_int(ctx, 'run_days')} days: {gb(k)}")
-                if ctx.apply:
-                    for p in old:
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
-                    ctx.removed_k += k
+        result = run(["brew", "--cache"], timeout=60)
+        if result.returncode == 0 and result.stdout.strip():
+            say(f"Homebrew downloads: {tilde(result.stdout.strip())}; retained for explicit package-manager cleanup.")
 
 
 # ----------------------------------------------------------------------------- chats
@@ -471,14 +605,30 @@ def chat_folders(ctx: Ctx):
     return open_paths, note
 
 
+class InUsePaths(set):
+    def __init__(self, paths=(), mount_roots=()):
+        super().__init__(paths)
+        self.mount_roots = set(mount_roots)
+
+
+def path_busy(path: str, busy) -> bool:
+    pn = norm(path)
+    return (any(inside(p, pn) for p in busy)
+            or any(inside(pn, mount) for mount in getattr(busy, "mount_roots", ())))
+
+
 def in_use_paths() -> set[str]:
     """Normalised paths a running program has open, or a running container mounts or was started from."""
     r = run(["lsof", "-n", "-P", "-Fn"], timeout=600, env={**os.environ, "LC_ALL": "en_US.UTF-8"})
     paths = {l[1:] for l in r.stdout.splitlines() if l.startswith("n/")}
-    if r.returncode == 124 or len(paths) < 10:
+    if r.returncode != 0 or r.stderr.strip() or len(paths) < 10:
         raise RuntimeError("could not list open files (lsof), so nothing can be judged unused; stopped this step")
+    mount_roots = set()
     if have("docker") and run(["docker", "info"], timeout=20).returncode == 0:
-        ids = run(["docker", "ps", "-q"], timeout=60).stdout.split()
+        listing = run(["docker", "ps", "-q"], timeout=60)
+        if listing.returncode:
+            raise RuntimeError("could not list running containers; stopped this step")
+        ids = listing.stdout.split()
         if ids:
             ins = run(["docker", "inspect", *ids], timeout=120)
             if ins.returncode != 0:
@@ -487,10 +637,11 @@ def in_use_paths() -> set[str]:
                 for m in c.get("Mounts") or []:
                     if m.get("Source"):
                         paths.add(m["Source"])
+                        mount_roots.add(norm(m["Source"]))
                 wd = ((c.get("Config") or {}).get("Labels") or {}).get("com.docker.compose.project.working_dir")
                 if wd:
                     paths.add(wd)
-    return {norm(p) if p.startswith("/") else p for p in paths}
+    return InUsePaths({norm(p) if p.startswith("/") else p for p in paths}, mount_roots)
 
 
 def lock_owner_alive(reason: str):
@@ -601,8 +752,11 @@ def ignored_keep_list(wt: str, cap_k: int):
         is_dir = rel.endswith("/")
         if is_dir and os.path.lexists(os.path.join(full, ".git")):
             return None, -2  # a whole repository or worktree is hiding in ignored files
-        if (is_dir and rel.rstrip("/").split("/")[-1] in HEAVY_IGNORED) or rel.endswith((".log", ".tsbuildinfo")):
-            continue
+        # Ignored names are not proof of disposability. Preserve every ignored byte.
+        if is_dir:
+            for base, dirs, files in os.walk(full, followlinks=False):
+                if ".git" in dirs or ".git" in files:
+                    return None, -2
         k = du_k(full) if os.path.isdir(full) else (os.lstat(full).st_size // 1024 if os.path.lexists(full) else 0)
         total += k
         keep.append(rel.rstrip("/"))
@@ -611,14 +765,29 @@ def ignored_keep_list(wt: str, cap_k: int):
     return keep, total
 
 
+def nested_mount(path: str) -> bool:
+    result = run(["mount"], timeout=30)
+    if result.returncode or not result.stdout.strip():
+        raise RuntimeError("could not inspect mounted filesystems")
+    target = norm(path)
+    for line in result.stdout.splitlines():
+        match = re.search(r" on (.+) \(", line)
+        if not match:
+            raise RuntimeError("could not parse mounted filesystems")
+        if inside(norm(match.group(1)), target):
+            return True
+    return False
+
+
 def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_files, clean_also=()):
     """Returns (verdict, reason, info). verdict: remove | keep."""
     wt = real(e["path"])
     if e["prunable"] or not os.path.isdir(wt):
         return "keep", "folder already gone (git worktree prune tidies it)", {}
-    if under(wt, never):
+    if path_protected(ctx, Path(wt)) or under(wt, never) or any(inside(norm(p), norm(wt)) for p in never):
         return "keep", "under a 'never' path", {}
-    if matches(wt, protect_globs) or matches(e["path"], protect_globs):
+    if (matches(wt, protect_globs) or matches(e["path"], protect_globs)
+            or any(inside(norm(p), norm(wt)) for pattern in protect_globs for p in glob.glob(pattern))):
         return "keep", "protected in config", {}
     wn = norm(wt)
     claude_made = ("/.claude/worktrees/" in wn or wn in APP_WORKTREES
@@ -627,7 +796,7 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
         return "keep", "not made by Claude (add it to clean_also in settings to include it)", {}
     if any(inside(p, wn) for p in chat_paths):
         return "keep", "a Claude chat works in it", {}
-    if any(inside(p, wn) for p in open_files):
+    if path_busy(wt, open_files):
         return "keep", "a running program or container is using it", {}
     stale_lock = False
     if e["locked"] is not None:
@@ -637,6 +806,8 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
         if alive:
             return "keep", "its chat is still open (helper-agent lock)", {}
         stale_lock = True
+    if nested_mount(wt):
+        return "keep", "contains a mounted filesystem", {}
     gd = git_dir(wt)
     if not gd or not os.path.isdir(gd):
         return "keep", "cannot read its git data", {}
@@ -648,7 +819,10 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
     if os.path.exists(os.path.join(gd, "info/sparse-checkout")) and \
             git("config", "--bool", "core.sparseCheckout", cwd=wt).stdout.strip() == "true":
         return "keep", "sparse checkout", {}
-    flags = git("ls-files", "-v", cwd=wt).stdout
+    flags_result = git("ls-files", "-v", cwd=wt)
+    if flags_result.returncode:
+        return "keep", "could not inspect tracked-file flags", {}
+    flags = flags_result.stdout
     if any(l[:1].islower() or l.startswith("S ") for l in flags.splitlines()):
         return "keep", "has files git is told to ignore changes to (skip-worktree / assume-unchanged)", {}
     st = git("status", "--porcelain=v1", "--ignore-submodules=none", cwd=wt)
@@ -675,7 +849,7 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
     keep_files, total_k = ignored_keep_list(wt, cap_k)
     if keep_files is None:
         why = {-1: "could not list its ignored files", -2: "a git repository sits inside its ignored files"}.get(
-            total_k, f"over {cap_k // 1024} MB of ignored files that are not build output")
+            total_k, f"over {cap_k // 1024} MB of ignored files requiring preservation")
         return "keep", why, {}
     return "remove", f"clean, all commits on a remote, idle {idle_h / 24:.0f}d", {
         "head": head, "gd": gd, "stale_lock": stale_lock, "keep_files": keep_files, "lock": e["locked"], "lost": lost}
@@ -714,13 +888,18 @@ def backup_name(main: str, wt: str) -> str:
 def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_files) -> str | None:
     """Re-checks, backs up, removes. Returns an error string or None."""
     gd = info["gd"]
+    if nested_mount(wt) or path_protected(ctx, Path(wt)):
+        return "mounted filesystem or protected path"
     wn = norm(wt)
     if any(inside(p, wn) for p in chat_paths):
         return "a chat started using it"
-    if any(inside(p, wn) for p in open_files):
+    if path_busy(wt, open_files):
         return "a program started using it"
     # re-check right before removing: another chat may have started using it since the scan
-    if git("status", "--porcelain=v1", cwd=wt).stdout.strip():
+    status = git("status", "--porcelain=v1", cwd=wt)
+    if status.returncode:
+        return "git status failed since the scan"
+    if status.stdout.strip():
         return "changed since the scan"
     if git("rev-parse", "HEAD", cwd=wt).stdout.strip() != info["head"]:
         return "moved since the scan"
@@ -738,7 +917,19 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
     lost = reflog_only_commits(wt, gd)
     if lost is None:
         return "could not check its history log"
-    name = backup_name(main, wt)
+    def ignored_snapshot():
+        rows = []
+        for rel in keep_files:
+            root = Path(wt, rel)
+            paths = [root]
+            if root.is_dir() and not root.is_symlink():
+                for base, dirs, files in os.walk(root, followlinks=False):
+                    paths.extend(Path(base, name) for name in dirs + files)
+            for path in paths:
+                rows.append((str(path), file_identity(path.lstat())))
+        return sorted(rows)
+    ignored_before = ignored_snapshot()
+    name = backup_name(main, wt) + "-" + ctx.run_id + "-" + uuid.uuid4().hex[:8]
     ref = f"refs/backup/disk-cleanup/{ctx.today}/{name}"
     n = 1
     while git("rev-parse", "-q", "--verify", ref, cwd=main).returncode == 0:
@@ -753,21 +944,51 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
         dest = STATE / "backups" / ctx.today / (name.replace("/", "__") + ".tgz")
         dest.parent.mkdir(parents=True, exist_ok=True)
         try:
-            with tarfile.open(dest, "w:gz") as tf:
-                for rel in info["keep_files"]:
-                    tf.add(os.path.join(wt, rel), arcname=rel)
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as raw:
+                with tarfile.open(fileobj=raw, mode="w:gz") as tf:
+                    for rel in info["keep_files"]:
+                        tf.add(os.path.join(wt, rel), arcname=rel)
+                raw.flush()
+                os.fsync(raw.fileno())
+            with tarfile.open(dest, "r:gz") as tf:
+                names = tf.getnames()
+                if any(rel not in names for rel in info["keep_files"]):
+                    return "ignored-file archive verification failed"
+                for member in tf:
+                    if member.isfile():
+                        f = tf.extractfile(member)
+                        while f.read(1024*1024):
+                            pass
         except Exception as ex:
             return f"could not back up ignored files ({ex})"
+    # Backup may take time. Refresh activity and status after it, immediately before removal.
+    if nested_mount(wt):
+        return "mounted filesystem appeared during backup"
+    fresh_chats, _ = chat_folders(ctx)
+    fresh_open = in_use_paths()
+    if any(inside(norm(p), wn) for p in fresh_chats) or path_busy(wt, fresh_open):
+        return "a chat or program started using it during backup"
+    current_keep, _ = ignored_keep_list(wt, cfg_int(ctx, "ignored_backup_mb") * 1024)
+    if current_keep != keep_files or ignored_snapshot() != ignored_before:
+        return "ignored content changed during backup"
+    status = git("status", "--porcelain=v1", cwd=wt)
+    if status.returncode or status.stdout.strip() or git("rev-parse", "HEAD", cwd=wt).stdout.strip() != info["head"]:
+        return "status or HEAD changed during backup"
     if info["stale_lock"]:
-        git("worktree", "unlock", wt, cwd=main)
+        if git("worktree", "unlock", wt, cwd=main).returncode:
+            return "could not release stale lock"
+    ctx.record(wt, "intent", operation="retire-worktree", backup_ref=ref)
     CRITICAL[0] = True  # a stop request waits until git has finished removing this one
     try:
         r = git("worktree", "remove", "--force", wt, cwd=main)
     finally:
         CRITICAL[0] = False
     if r.returncode != 0:
+        ctx.fail(wt, "git worktree removal failed; inspect possible partial cleanup")
         partial = " (partly removed)" if not os.path.isdir(os.path.join(wt, ".git")) and os.path.isdir(wt) else ""
         return (r.stderr.strip().splitlines() or ["git refused"])[-1] + partial
+    ctx.record(wt, "removed", operation="retire-worktree", backup_ref=ref)
     if STOP[0]:
         raise SystemExit(130)
     return None
@@ -779,7 +1000,7 @@ def step_worktrees(ctx: Ctx):
     chat_paths = {norm(p) for p in chat_raw}
     say(note)
     protect = cfg_paths(ctx, "protect")
-    never = [real(p) for p in cfg_paths(ctx, "never")]
+    never = [real(p) for pattern in cfg_paths(ctx, "never") for p in (glob.glob(pattern) or [pattern])]
     open_files = in_use_paths()
     repos = discover_repos(ctx, chat_raw)
     say(f"{len(repos)} repositories: " + ", ".join(tilde(m) for m in sorted(repos.values())))
@@ -809,6 +1030,9 @@ def step_worktrees(ctx: Ctx):
     for main, wt, why, info in plan:
         if STOP[0]:
             raise SystemExit(130)
+        chat_raw, _ = chat_folders(ctx)
+        chat_paths = {norm(p) for p in chat_raw}
+        open_files = in_use_paths()
         err = remove_worktree(ctx, main, wt, info, chat_paths, open_files)
         if err:
             say(f"  kept {tilde(wt)}: {err}")
@@ -820,106 +1044,14 @@ def step_worktrees(ctx: Ctx):
 
 # ----------------------------------------------------------------------------- docker
 def step_docker(ctx: Ctx):
-    step("Docker: stacks whose project folder is gone, untagged images, old build cache")
-    if not have("docker") or run(["docker", "info"], timeout=20).returncode != 0:
-        say("Docker is not running, skipped")
-        return
-    ids = run(["docker", "ps", "-aq"], timeout=60).stdout.split()
-    ins = run(["docker", "inspect", *ids], timeout=300) if ids else None
-    if ins is not None and ins.returncode != 0:
-        say("could not read containers, skipped")
-        return
-    projects: dict[str, list[dict]] = {}
-    for c in json.loads(ins.stdout) if ins else []:
-        labels = (c.get("Config") or {}).get("Labels") or {}
-        p = labels.get("com.docker.compose.project")
-        if p:
-            projects.setdefault(p, []).append({"id": c["Id"][:12], "state": (c.get("State") or {}).get("Status", ""),
-                                               "dir": labels.get("com.docker.compose.project.working_dir", "")})
-    seen_file = STATE / "docker-gone.json"
-    try:
-        seen = json.loads(seen_file.read_text())
-    except Exception:
-        seen = {}
-    now = time.time()
-    gone, first_sight = [], {}
-    for p, cs in sorted(projects.items()):
-        dirs = {c["dir"] for c in cs}
-        if all(d and d.startswith(str(HOME) + "/") and not os.path.exists(d) for d in dirs):
-            if any(c["state"] == "running" for c in cs):
-                say(f"running stack of a deleted folder, left alone: {p}")
-                continue
-            first_sight[p] = seen.get(p, now)
-            if now - first_sight[p] >= 3600:
-                gone.append(p)  # seen gone on an earlier run at least an hour ago
-    seen_file.write_text(json.dumps(first_sight))
-    waiting = len(first_sight) - len(gone)
-    say(f"stopped stacks of deleted folders: {len(gone)}" + (f" ({', '.join(gone[:8])})" if gone else "")
-        + (f"; {waiting} more seen for the first time, removed on a later run" if waiting else "")
-        + ". Their volumes are kept.")
-    if ctx.apply:
-        for p in gone:
-            ids = [c["id"] for c in projects[p]]
-            run(["docker", "rm", *ids], timeout=300)
-            q = run(["docker", "network", "ls", "-q", "--filter", f"label=com.docker.compose.project={p}"]).stdout.split()
-            if q:
-                run(["docker", "network", "rm", *q], timeout=300)
-            imgs = run(["docker", "image", "ls", "-q", "--filter", f"label=com.docker.compose.project={p}"]).stdout.split()
-            if imgs:
-                run(["docker", "image", "rm", *sorted(set(imgs))], timeout=300)
-        out = run(["docker", "image", "prune", "-f"], timeout=600).stdout.strip().splitlines()
-        say(f"untagged images: {out[-1] if out else 'none'}")
-        out = run(["docker", "builder", "prune", "-f", "--filter", "until=168h"], timeout=600).stdout.strip().splitlines()
-        say(f"build cache older than 7 days: {out[-1] if out else 'none'}")
-    else:
-        n = len(run(["docker", "images", "-qf", "dangling=true"]).stdout.split())
-        say(f"untagged images: {n}; build cache older than 7 days would be pruned")
+    step("Docker (report only)")
+    say("All containers, images, build cache and volumes are retained; use a reviewed Docker inventory separately.")
 
 
 # ----------------------------------------------------------------------------- agent runs
 def step_runs(ctx: Ctx):
-    dirs = [Path(p) for p in cfg_paths(ctx, "run_dirs") if os.path.isdir(p)]
-    if not dirs:
-        return
-    days = cfg_int(ctx, "run_days")
-    step(f"Agent run workspaces older than {days} days whose run has finished")
-    never = [real(p) for p in cfg_paths(ctx, "never")]
-    cutoff = time.time() - days * 86400
-    chat_raw, _ = chat_folders(ctx)
-    busy = {norm(p) for p in chat_raw} | in_use_paths()
-    picks = []
-    for d in dirs:
-        for run_dir in d.iterdir():
-            ws = run_dir / "workspace"
-            if not ws.is_dir() or (ws / ".git").exists() or under(real(ws), never):
-                continue  # a git worktree is judged by the worktree step
-            if ws.stat().st_mtime > cutoff:
-                continue
-            try:
-                s = json.loads((run_dir / "state.json").read_text())
-            except Exception:
-                continue  # nothing says the run has finished
-            if not s.get("finished"):
-                continue
-            pid = int(s.get("controller_pid") or 0)
-            if pid:
-                try:
-                    os.kill(pid, 0)
-                    continue  # still running
-                except PermissionError:
-                    continue  # exists, someone else's: treat as running
-                except OSError:
-                    pass
-            wsn = norm(str(ws))
-            if any(inside(b, wsn) for b in busy):
-                continue
-            picks.append(ws)
-    k = du_k(*picks) if picks else 0
-    say(f"{len(picks)} workspaces, {gb(k)} (each run's brief and record are kept)")
-    if ctx.apply:
-        for ws in picks:
-            shutil.rmtree(ws, ignore_errors=True)
-        ctx.removed_k += k
+    step("Agent run workspaces (report only)")
+    say("Retained: finished/old does not establish disposable output or verified handoff.")
 
 
 # ----------------------------------------------------------------------------- your own commands
@@ -938,13 +1070,15 @@ def step_commands(ctx: Ctx):
         for l in (r.stdout + r.stderr).strip().splitlines()[-20:]:
             say("  " + l[:150])
         if r.returncode:
-            say(f"  exit {r.returncode}")
+            ctx.fail(c, f"hook exited {r.returncode}")
 
 
 # ----------------------------------------------------------------------------- report
 def step_report(ctx: Ctx):
     step("For you to decide (never removed)")
-    paths = [HOME / ".codex", HOME / ".colima", HOME / "Library/Containers/com.docker.docker",
+    paths = [HOME / ".codex/sessions", HOME / ".codex/thread_history_1.sqlite",
+             HOME / ".codex/generated_images", HOME / ".codex/worktrees", HOME / ".codex/cache",
+             HOME / ".claude/projects", HOME / "Documents/ChatGPT", HOME / ".colima", HOME / "Library/Containers/com.docker.docker",
              HOME / ".gradle", HOME / "Library/Developer/CoreSimulator"] + [Path(p) for p in cfg_paths(ctx, "report")]
     # these are only reported, so a size measured within a day is good enough (du on them is slow)
     f = STATE / "report-sizes.json"
@@ -954,11 +1088,15 @@ def step_report(ctx: Ctx):
     except Exception:
         known = {}
     now, rows, keep = time.time(), [], {}
-    for p in paths:
+    current_free = free_k()
+    has_baseline = "_free_k" in known
+    previous_free = known.pop("_free_k", current_free)
+    refresh = ctx.options.refresh_report or not isinstance(previous_free, (int, float)) or previous_free - current_free > 10*1024*1024
+    for p in dict.fromkeys(paths):
         if not os.path.exists(p):
             continue
         e = known.get(str(p))
-        if (isinstance(e, list) and len(e) == 2 and all(isinstance(x, (int, float)) for x in e)
+        if (not refresh and isinstance(e, list) and len(e) == 2 and all(isinstance(x, (int, float)) for x in e)
                 and 0 <= now - e[1] < 86400):
             k, at = int(e[0]), e[1]
         else:
@@ -967,6 +1105,7 @@ def step_report(ctx: Ctx):
         rows.append((k, p, at))
     try:
         STATE.mkdir(parents=True, exist_ok=True)
+        keep["_free_k"] = current_free if refresh or not has_baseline else previous_free
         f.with_suffix(".tmp").write_text(json.dumps(keep))
         os.replace(f.with_suffix(".tmp"), f)
     except OSError:
@@ -975,12 +1114,38 @@ def step_report(ctx: Ctx):
         if k > 1048576:
             age = int((now - at) // 3600)
             say(f"{gb(k):>9}  {tilde(str(p))}" + (f"  (measured {age} h ago)" if age else ""))
-    say("Chat transcripts are never touched. Archive finished chats in the Claude app so their worktrees can go.")
+    say("Folder allocations may share APFS blocks: do not sum nested/shared rows as physical reclaim estimates.")
+    say("Chat history, generated artwork and databases are retained. Worktree retirement is separate.")
+    say("Build-output candidates inside retained worktrees require an exact reviewed inventory and idle window.")
+    generated = []
+    for pattern in cfg_paths(ctx, "generated_outputs"):
+        for raw in glob.glob(pattern):
+            p = Path(raw)
+            if not p.is_dir() or root_has_alias(p):
+                continue
+            if not any(inside(norm(str(p)), norm(str(parent))) for parent in generated):
+                generated = [q for q in generated if not inside(norm(str(q)), norm(str(p)))]
+                generated.append(p)
+    for p in sorted(generated):
+        marker = "Next.js products" if p.name == ".next" and ((p / "BUILD_ID").is_file() or (p / "cache").is_dir()) else "unverified generated-output candidate"
+        say(f"{gb(du_k(p))} {tilde(str(p))} ({marker}; retained, included in parent folder totals)")
 
 
 def main() -> int:
-    apply = "--apply" in sys.argv
-    if "--init-config" in sys.argv:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag, help_text in [
+        ("apply", "Apply verified cache cleanup"), ("init-config", "Initialize settings"),
+        ("retire-worktrees", "Accepted for compatibility; Clean up retires eligible worktrees"),
+        ("run-hooks", "Accepted for compatibility; configured commands run on every run"),
+        ("idle-caches", "Reset verified Go/lint hash entries, including recent entries"),
+        ("builds-paused", "Affirm build producers are coordinated and paused until cleanup completes"),
+        ("refresh-report", "Refresh cached folder measurements")]:
+        parser.add_argument("--" + flag, action="store_true", help=help_text)
+    options = parser.parse_args()
+    if options.idle_caches and not options.builds_paused:
+        parser.error("--idle-caches requires --builds-paused after coordinating all build producers")
+    apply = options.apply
+    if options.init_config:
         load_config()
         print(CONFIG)
         return 0
@@ -1005,7 +1170,7 @@ def main() -> int:
         last.symlink_to(log)
     except OSError:
         pass
-    ctx = Ctx(apply)
+    ctx = Ctx(apply, options)
     start = free_k()
     print(f"Disk clean-up, {'apply' if apply else 'preview'}, {dt.datetime.now():%a %d %b %Y %H:%M}. Free: {gb(start)}")
     print(f"Settings: {tilde(str(CONFIG))}")
@@ -1016,28 +1181,39 @@ def main() -> int:
              "docker": step_docker, "runs": step_runs, "report": step_report}
     only = [x.strip() for x in os.environ.get("DC_STEPS", "").split(",") if x.strip()]
     times = []
-    for name in (only or list(steps)):
-        if STOP[0]:
-            raise SystemExit(130)
-        t0 = time.monotonic()
-        try:
-            steps[name](ctx)
-        except SystemExit:
-            raise
-        except Exception as ex:
-            rc = 1
-            say(f"step failed: {type(ex).__name__}: {ex}")
-        took = time.monotonic() - t0
-        times.append(f"{name} {took:.0f}s")
-        say(f"(took {took:.1f}s)")
-    end = free_k()
-    print()
-    print("Time per step: " + ", ".join(times))
-    print(f"Done. Free: {gb(start)} -> {gb(end)}" if apply else f"Preview done. Free: {gb(end)}.")
-    print(f"Log: {log}")
-    sys.stdout.flush()
-    tee.stdin.close()
-    tee.wait()
+    interrupted = False
+    try:
+        for name in (only or list(steps)):
+            if STOP[0]:
+                raise SystemExit(130)
+            t0 = time.monotonic()
+            try:
+                steps[name](ctx)
+            except SystemExit:
+                raise
+            except Exception as ex:
+                rc = 1
+                say(f"step failed: {type(ex).__name__}: {ex}")
+            took = time.monotonic() - t0
+            times.append(f"{name} {took:.0f}s")
+            say(f"(took {took:.1f}s)")
+    except SystemExit:
+        interrupted = True
+        rc = 130
+    finally:
+        end = free_k()
+        print()
+        print("Time per step: " + ", ".join(times))
+        rc = max(rc, int(ctx.errors > 0))
+        prefix = "Stopped." if interrupted else "Done."
+        print(f"{prefix} Free: {gb(start)} -> {gb(end)}; physical delta {(end-start)*1024/1e9:+.3f} GB; {ctx.errors} action errors."
+              if apply else f"Preview {'stopped' if interrupted else 'done'}. Free: {gb(end)}.")
+        print(f"Action journal: {STATE / (ctx.run_id + '-actions.jsonl')}; an intent without outcome needs inspection.")
+        print("Concurrent writes can affect free-space delta. Stopping may leave partial cleanup.")
+        print(f"Log: {log}")
+        sys.stdout.flush()
+        tee.stdin.close()
+        tee.wait()
     return rc
 
 
