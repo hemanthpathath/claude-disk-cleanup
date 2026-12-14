@@ -62,6 +62,12 @@ run_days = 14
 cache_wipe_min_gb = 5
 # Ignored files (like .env) larger than this in total keep a worktree, rather than being lost.
 ignored_backup_mb = 50
+# A chat left open (not archived) but unused this many days no longer protects its worktree; the worktree
+# must still be clean, idle, unused by any program and have every commit on a remote. 0 = open chats
+# always protect.
+open_chat_idle_days = 14
+# A scheduled run removes at most this many worktrees; if more qualify it removes none and says so.
+scheduled_max_worktrees = 10
 
 [paths]
 # Worktrees that are never removed: your own long-lived working copies.
@@ -83,16 +89,31 @@ run_dirs =
 # Exact generated-output paths inside retained worktrees to measure, never delete automatically.
 # e.g. ~/code/app/workspace-1/apps/web/.next
 generated_outputs =
+# Ignored folders with these exact names count as reinstallable, so they are neither archived nor counted
+# toward ignored_backup_mb when a worktree is retired (they are still searched for nested repositories).
+# node_modules counts only with a package-manager marker (.modules.yaml or .package-lock.json) and no
+# unsaved pnpm patches. Leave empty to archive every ignored file.
+regenerable =
+    node_modules
+    .next
+    .turbo
+    __pycache__
+    .pytest_cache
+    .mypy_cache
+    .ruff_cache
 
 [commands]
 # Shell commands run right after the worktree step (before Docker), one per line, from your home folder.
 # Use them for tools that clean up after themselves (dev databases, Docker stacks of a dev tool).
-# Both hooks are disabled unless --run-hooks is explicitly passed. They bypass app safety guards.
-# Never use database/volume deletion hooks without a separate reviewed plan.
+# after_clean runs on every Clean up you start; after_preview on every Preview. Writing a command here
+# is the opt-in. Commands bypass this app's safety rules: review each one, and never use database or
+# volume deletion commands without a separate reviewed plan.
 #   e.g.  after_clean   = cd ~/code/myrepo && mytool gc --yes
 #         after_preview = cd ~/code/myrepo && mytool gc --dry-run
 after_clean =
 after_preview =
+# The daily scheduled clean-up runs nobody is watching, so it skips these commands unless this is yes.
+run_when_scheduled = no
 """
 
 APP_WORKTREES: set[str] = set()
@@ -117,17 +138,40 @@ class Ctx:
         self.cfg = load_config()
         self.today = dt.date.today().isoformat()
         self.removed_k = 0
+        self.worktrees_removed: list[str] = []
         self.options = options or argparse.Namespace(retire_worktrees=False, docker_cleanup=False,
             run_hooks=False, idle_caches=False, builds_paused=False, refresh_report=False)
+        self.scheduled = bool(getattr(self.options, "scheduled", False))
         self.errors = 0
         self.run_id = dt.datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+        self._journal = None
+        self._unsynced = 0
+        self._never_roots = None
 
-    def record(self, path, status, **details):
-        STATE.mkdir(parents=True, exist_ok=True)
-        with (STATE / (self.run_id + "-actions.jsonl")).open("a") as f:
-            f.write(json.dumps(dict(path=str(path), status=status, **details)) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
+    def record(self, path, status, sync=True, **details):
+        """Append to the action journal. Every line reaches the OS before the action it describes;
+        sync=False (cache files, where a lost line only hides a deleted cache entry) syncs to disk
+        every 1000 lines and at the end of the run instead of after each line."""
+        if self._journal is None:
+            STATE.mkdir(parents=True, exist_ok=True)
+            self._journal = (STATE / (self.run_id + "-actions.jsonl")).open("a")
+        self._journal.write(json.dumps(dict(path=str(path), status=status, **details)) + "\n")
+        self._journal.flush()
+        self._unsynced += 1
+        if sync or self._unsynced >= 1000:
+            self.sync_journal()
+
+    def sync_journal(self):
+        if self._journal is not None and self._unsynced:
+            os.fsync(self._journal.fileno())
+            self._unsynced = 0
+
+    def never_roots(self):
+        """Resolved 'never' paths, worked out once per run (a glob per file was most of the cache step)."""
+        if self._never_roots is None:
+            self._never_roots = [norm(real(x)) for pattern in cfg_paths(self, "never")
+                                 for x in (glob.glob(pattern) or [pattern])]
+        return self._never_roots
 
     def fail(self, path, message):
         self.errors += 1
@@ -306,10 +350,8 @@ def cache_tools(root: Path):
 
 def path_protected(ctx: Ctx, path: Path) -> bool:
     """Protect ancestors too: deleting a parent must not erase a nested never path."""
-    roots = [Path(real(x)) for pattern in cfg_paths(ctx, "never")
-             for x in (glob.glob(pattern) or [pattern])]
     p = norm(str(path))
-    return any(inside(p, norm(str(r))) or inside(norm(str(r)), p) for r in roots)
+    return any(inside(p, r) or inside(r, p) for r in ctx.never_roots())
 
 
 def root_has_alias(path: Path):
@@ -333,13 +375,19 @@ def file_identity(st):
 
 
 def go_cache_scan(root: Path, minutes: int) -> tuple[list[tuple[str, int]], int]:
+    """Old entries of a Go-style hash cache. Its 256 two-letter folders are read in parallel (the system calls
+    release the GIL); an error in any folder aborts the scan rather than silently skipping that folder."""
+    from concurrent.futures import ThreadPoolExecutor
     cutoff = time.time() - minutes * 60
-    old, used = [], 0
     device = root.stat().st_dev
-    for directory in root.iterdir():
-        if directory.is_symlink() or not directory.is_dir() or directory.stat().st_dev != device or not re.fullmatch(r"[0-9a-f]{2}", directory.name):
-            continue
-        for p in directory.iterdir():
+
+    def scan(directory: Path):
+        old, used = [], 0
+        try:
+            names = list(directory.iterdir())
+        except FileNotFoundError:
+            return old, used  # Go removed this folder since the listing: nothing in it to clean
+        for p in names:
             try:
                 st = p.lstat()
             except FileNotFoundError:
@@ -350,6 +398,15 @@ def go_cache_scan(root: Path, minutes: int) -> tuple[list[tuple[str, int]], int]
             if (stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and GO_ENTRY.fullmatch(p.name)
                     and p.name.startswith(directory.name) and max(st.st_mtime, st.st_ctime) < cutoff):
                 old.append((str(p), st.st_blocks * 512))
+        return old, used
+
+    dirs = [d for d in root.iterdir()
+            if not d.is_symlink() and d.is_dir() and d.stat().st_dev == device and re.fullmatch(r"[0-9a-f]{2}", d.name)]
+    old, used = [], 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for o, u in pool.map(scan, sorted(dirs)):  # map re-raises a worker's exception here
+            old.extend(o)
+            used += u
     return old, used // 1024
 
 
@@ -377,25 +434,33 @@ def clean_files(ctx, root, entries, minutes=0, gate=True):
             continue
     if gate:
         ensure_idle(root)
+    # Folder checks once per folder, not per file. A folder swapped for a symlink after this check still cannot
+    # redirect a removal: each file's device, inode, size and times must match its snapshot (identity).
+    folder_ok: dict[Path, bool] = {}
     for i, (p, identity) in enumerate(snapshots):
         if STOP[0]:
             raise SystemExit(130)
         if gate and i % 100 == 0:
             ensure_idle(root)
         try:
-            if p.resolve() != p or path_protected(ctx, p):
+            parent = p.parent
+            if parent not in folder_ok:
+                folder_ok[parent] = (not root_has_alias(parent) and Path(real(parent)) == parent
+                                     and not path_protected(ctx, parent))
+            if not folder_ok[parent] or p.is_symlink():
                 continue
-            ctx.record(p, "intent", identity=identity)
+            ctx.record(p, "intent", sync=False, identity=identity)
             n = remove_if_still_old(str(p), minutes, identity)
             if n is not None:
                 ctx.removed_k += n // 1024
-                ctx.record(p, "removed", allocated_bytes=n)
+                ctx.record(p, "removed", sync=False, allocated_bytes=n)
             else:
-                ctx.record(p, "kept", reason="identity/age changed")
+                ctx.record(p, "kept", sync=False, reason="identity/age changed")
         except FileNotFoundError:
-            ctx.record(p, "kept", reason="disappeared concurrently")
+            ctx.record(p, "kept", sync=False, reason="disappeared concurrently")
         except OSError as ex:
             ctx.fail(p, str(ex))
+    ctx.sync_journal()
 
 
 def step_caches(ctx: Ctx):
@@ -553,36 +618,40 @@ def chat_folders(ctx: Ctx):
     APP_WORKTREES.clear()
     archived_cli: set[str] = set()
     known_cli: set[str] = set()
+    open_chats = []  # (cli ids, folders, last use from the record) for chats not archived
     n_open = n_arch = n_bad = 0
+    now = time.time()
     if CLAUDE_APP.exists():
         for f in CLAUDE_APP.glob("*/*/local_*.json"):
             try:
                 d = json.loads(f.read_text())
+                mtime = f.stat().st_mtime
             except Exception:
                 n_bad += 1
                 continue
             if not isinstance(d, dict) or "sessionId" not in d:
                 continue
-            cli = d.get("cliSessionId") or ""
+            clis = {c for c in (d.get("cliSessionId"), d.get("lastAssistantCliSessionId")) if isinstance(c, str) and c}
             if isinstance(d.get("worktreePath"), str) and d["worktreePath"].startswith("/"):
                 APP_WORKTREES.add(norm(d["worktreePath"]))
-            known_cli.add(cli)
+            known_cli.update(clis or {""})
             if d.get("isArchived"):
                 n_arch += 1
-                archived_cli.add(cli)
+                archived_cli.update(clis)
                 continue
             n_open += 1
-            for k in ("cwd", "worktreePath", "originCwd"):
-                v = d.get(k)
-                if isinstance(v, str) and v.startswith("/"):
-                    open_paths.add(real(v))
+            folders = {real(v) for k in ("cwd", "worktreePath", "originCwd")
+                       if isinstance(v := d.get(k), str) and v.startswith("/")}
+            open_chats.append((clis, folders, record_last_use(d, mtime, now)))
     # transcripts: chats the app does not know, or does not say are archived
     app_known = CLAUDE_APP.exists() and (n_open + n_arch) > 0 and n_bad == 0
     # without app records nothing says a chat is finished, so every transcript protects its folders
-    cutoff = time.time() - cfg_int(ctx, "chat_days") * 86400 if app_known else 0
+    cutoff = now - cfg_int(ctx, "chat_days") * 86400 if app_known else 0
     n_tx = 0
     cache = load_tx_cache()
     seen: dict[str, list] = {}
+    tx_by_chat: dict[str, set] = {}   # chat id -> folders its recent transcripts name
+    tx_last: dict[str, float] = {}    # chat id -> newest transcript write
     if CLAUDE_PROJECTS.exists():
         for proj in CLAUDE_PROJECTS.iterdir():
             if not proj.is_dir():
@@ -591,6 +660,7 @@ def chat_folders(ctx: Ctx):
                 chat_id = t.stem if t.parent == proj else t.parent.parent.name
                 try:
                     st = t.stat()
+                    tx_last[chat_id] = max(tx_last.get(chat_id, 0.0), st.st_mtime)
                     if st.st_mtime < cutoff or chat_id in archived_cli:
                         continue
                     entry = tx_folders(t, st, cache.get(str(t)))
@@ -598,11 +668,39 @@ def chat_folders(ctx: Ctx):
                     continue
                 seen[str(t)] = entry
                 n_tx += 1
-                open_paths.update(real_once(v) for v in entry[5])
+                tx_by_chat.setdefault(chat_id, set()).update(real_once(v) for v in entry[5])
     save_tx_cache(seen)
-    note = (f"{n_open} open and {n_arch} archived chats in the Claude app, {n_tx} transcripts"
+    # An open chat unused for open_chat_idle_days stops protecting its folders, and so do its transcripts.
+    # Only with every app record readable; a program still running in a folder protects it regardless (lsof).
+    idle_days = cfg_int(ctx, "open_chat_idle_days")
+    idle_cli: set[str] = set()
+    n_idle = 0
+    for clis, folders, last in open_chats:
+        last = max([last] + [tx_last.get(c, 0.0) for c in clis])
+        if app_known and idle_days > 0 and clis and now - last > idle_days * 86400:
+            idle_cli.update(clis)
+            n_idle += 1
+        else:
+            open_paths.update(folders)
+    for chat_id, folders in tx_by_chat.items():
+        if chat_id not in idle_cli:
+            open_paths.update(folders)
+    note = (f"{n_open} open ({n_idle} unused for {idle_days}+ days, so not protecting) and {n_arch} archived chats"
+            f" in the Claude app, {n_tx} transcripts"
             if app_known else f"Claude app records missing or unreadable ({n_bad}); all {n_tx} transcripts protect their folders")
     return open_paths, note
+
+
+def record_last_use(d: dict, mtime: float, now: float) -> float:
+    """Last use of an app chat: its record's lastActivityAt (epoch ms) or the record file's time, whichever
+    is newer. A missing, non-numeric or implausible value (before 2024 or in the future) counts as now."""
+    v = d.get("lastActivityAt")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return now
+    secs = v / 1000.0
+    if not (1704067200 <= secs <= now + 86400):  # 1 Jan 2024 .. tomorrow; a seconds value lands before 2024
+        return now
+    return max(secs, mtime)
 
 
 class InUsePaths(set):
@@ -741,7 +839,66 @@ def last_activity(wt: str, gd: str) -> float:
     return max(ts) if ts else 0.0
 
 
-def ignored_keep_list(wt: str, cap_k: int):
+def submodule_data(wt: str) -> str | None:
+    """Why this worktree may hold submodule data (keep it), or None if it holds none.
+    A .gitmodules file alone is not data: most checkouts of a repo with submodules never initialise them.
+    Paths come from the index (gitlinks, mode 160000) and .gitmodules; any doubt keeps the worktree."""
+    r = git("rev-parse", "--git-path", "modules", cwd=wt)
+    if r.returncode or not r.stdout.strip():
+        return "could not check its submodules"
+    modules = os.path.join(wt, r.stdout.strip())
+    try:
+        if os.path.lexists(modules) and (not os.path.isdir(modules) or os.path.islink(modules) or os.listdir(modules)):
+            return "has initialised submodules (their history lives inside this worktree's git data)"
+    except OSError:
+        return "could not check its submodules"
+    paths = set()
+    ls = git("ls-files", "-s", "-z", cwd=wt)
+    if ls.returncode:
+        return "could not check its submodules"
+    for entry in filter(None, ls.stdout.split("\0")):
+        meta, _, path = entry.partition("\t")
+        if meta.startswith("160000 "):
+            paths.add(path)
+    if os.path.lexists(os.path.join(wt, ".gitmodules")):
+        c = git("config", "-z", "-f", ".gitmodules", "--get-regexp", r"^submodule\..*\.path$", cwd=wt)
+        if c.returncode not in (0, 1):  # 1 = no such entries
+            return "could not read .gitmodules"
+        for entry in filter(None, c.stdout.split("\0")):
+            _, _, path = entry.partition("\n")
+            if path:
+                paths.add(path)
+    for p in sorted(paths):
+        full = os.path.join(wt, p)
+        try:
+            if os.path.lexists(full) and (os.path.islink(full) or not os.path.isdir(full) or os.listdir(full)):
+                return f"a submodule folder holds files ({p})"
+        except OSError:
+            return "could not check its submodules"
+    return None
+
+
+def regen_names(ctx: Ctx) -> frozenset:
+    raw = ctx.cfg.get("paths", "regenerable", fallback="")
+    return frozenset(l.strip() for l in raw.splitlines() if l.strip() and not l.strip().startswith("#") and "/" not in l)
+
+
+def regenerable_dir(wt: str, rel: str, names) -> bool:
+    """An ignored, real directory with an exact reinstallable name. node_modules must carry a package
+    manager's marker and no unsaved pnpm patch work, whose edits exist only inside node_modules."""
+    if not rel.endswith("/"):
+        return False  # a file or a symlink (git lists a symlinked folder without the slash)
+    full = os.path.join(wt, rel)
+    name = os.path.basename(rel.rstrip("/"))
+    if name not in names or os.path.islink(full) or not os.path.isdir(full):
+        return False
+    if name == "node_modules":
+        has_marker = any(os.path.isfile(os.path.join(full, m)) for m in (".modules.yaml", ".package-lock.json"))
+        return has_marker and not os.path.lexists(os.path.join(full, ".pnpm_patches"))
+    return True
+
+
+def ignored_keep_list(wt: str, cap_k: int, regen=()):
     """Small ignored files worth keeping (e.g. .env). Returns (paths, total_k) or (None, total_k) if over cap."""
     r = git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", cwd=wt)
     if r.returncode != 0:
@@ -752,11 +909,15 @@ def ignored_keep_list(wt: str, cap_k: int):
         is_dir = rel.endswith("/")
         if is_dir and os.path.lexists(os.path.join(full, ".git")):
             return None, -2  # a whole repository or worktree is hiding in ignored files
-        # Ignored names are not proof of disposability. Preserve every ignored byte.
+        # Every ignored folder is searched for a repository hiding inside it, reinstallable ones included.
         if is_dir:
             for base, dirs, files in os.walk(full, followlinks=False):
                 if ".git" in dirs or ".git" in files:
                     return None, -2
+        # Only exact reinstallable names with their markers (regenerable in settings) skip the archive;
+        # everything else ignored is preserved byte for byte.
+        if regenerable_dir(wt, rel, regen):
+            continue
         k = du_k(full) if os.path.isdir(full) else (os.lstat(full).st_size // 1024 if os.path.lexists(full) else 0)
         total += k
         keep.append(rel.rstrip("/"))
@@ -814,8 +975,9 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
     for f in IN_PROGRESS:
         if os.path.exists(os.path.join(gd, f)):
             return "keep", f"a {f.lower().replace('_', ' ')} is in progress", {}
-    if os.path.exists(os.path.join(wt, ".gitmodules")) or os.path.isdir(os.path.join(gd, "modules")):
-        return "keep", "has submodules (their history lives inside this worktree's git data)", {}
+    sub = submodule_data(wt)
+    if sub:
+        return "keep", sub, {}
     if os.path.exists(os.path.join(gd, "info/sparse-checkout")) and \
             git("config", "--bool", "core.sparseCheckout", cwd=wt).stdout.strip() == "true":
         return "keep", "sparse checkout", {}
@@ -846,7 +1008,7 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
     if idle_h < cfg_int(ctx, "idle_hours"):
         return "keep", f"used {idle_h:.0f}h ago", {}
     cap_k = cfg_int(ctx, "ignored_backup_mb") * 1024
-    keep_files, total_k = ignored_keep_list(wt, cap_k)
+    keep_files, total_k = ignored_keep_list(wt, cap_k, regen_names(ctx))
     if keep_files is None:
         why = {-1: "could not list its ignored files", -2: "a git repository sits inside its ignored files"}.get(
             total_k, f"over {cap_k // 1024} MB of ignored files requiring preservation")
@@ -910,7 +1072,7 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
     was_lock = info["lock"].strip() if info["lock"] is not None else None
     if now_lock != was_lock:
         return "lock changed since the scan"
-    keep_files, _ = ignored_keep_list(wt, cfg_int(ctx, "ignored_backup_mb") * 1024)
+    keep_files, _ = ignored_keep_list(wt, cfg_int(ctx, "ignored_backup_mb") * 1024, regen_names(ctx))
     if keep_files is None:
         return "its ignored files changed since the scan"
     info["keep_files"] = keep_files
@@ -969,12 +1131,15 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
     fresh_open = in_use_paths()
     if any(inside(norm(p), wn) for p in fresh_chats) or path_busy(wt, fresh_open):
         return "a chat or program started using it during backup"
-    current_keep, _ = ignored_keep_list(wt, cfg_int(ctx, "ignored_backup_mb") * 1024)
+    current_keep, _ = ignored_keep_list(wt, cfg_int(ctx, "ignored_backup_mb") * 1024, regen_names(ctx))
     if current_keep != keep_files or ignored_snapshot() != ignored_before:
         return "ignored content changed during backup"
     status = git("status", "--porcelain=v1", cwd=wt)
     if status.returncode or status.stdout.strip() or git("rev-parse", "HEAD", cwd=wt).stdout.strip() != info["head"]:
         return "status or HEAD changed during backup"
+    sub = submodule_data(wt)  # `git worktree remove --force` would delete submodules set up since the scan
+    if sub:
+        return f"{sub} (since the scan)"
     if info["stale_lock"]:
         if git("worktree", "unlock", wt, cwd=main).returncode:
             return "could not release stale lock"
@@ -1022,6 +1187,17 @@ def step_worktrees(ctx: Ctx):
     say("kept: " + "; ".join(f"{len(v)} {k}" for k, v in sorted(kept.items(), key=lambda kv: -len(kv[1]))))
     if not ctx.apply:
         return
+    fingerprint = rules_fingerprint(ctx)
+    if ctx.scheduled:
+        cap = cfg_int(ctx, "scheduled_max_worktrees")
+        if confirmed_rules() != fingerprint:
+            say("scheduled run removes no worktrees: the rules or settings changed since the last Clean up you "
+                "started yourself. Run Clean up now once to confirm them.")
+            return
+        if len(plan) > cap:
+            say(f"scheduled run removes no worktrees: {len(plan)} qualify, more than scheduled_max_worktrees ({cap}). "
+                "Check the list above and run Clean up now yourself.")
+            return
     done = 0
     # fresh look just before removing: chats and programs may have moved in since the scan
     chat_raw, _ = chat_folders(ctx)
@@ -1039,7 +1215,35 @@ def step_worktrees(ctx: Ctx):
         else:
             done += 1
             ctx.removed_k += sizes[wt]
+            ctx.worktrees_removed.append(os.path.basename(wt))
     say(f"removed {done}; backup refs under refs/backup/disk-cleanup/{ctx.today}/ in each repository")
+    if not ctx.scheduled:
+        save_confirmed_rules(fingerprint)  # a Clean up you started confirms these rules for scheduled runs
+
+
+RULES_VERSION = "3"  # bump when the worktree rules change, so scheduled runs wait for a confirmed Clean up
+
+
+def rules_fingerprint(ctx: Ctx) -> str:
+    parts = {s: dict(ctx.cfg.items(s)) for s in ("limits", "paths") if ctx.cfg.has_section(s)}
+    return hashlib.sha256(json.dumps([RULES_VERSION, parts], sort_keys=True).encode()).hexdigest()
+
+
+def confirmed_rules() -> str:
+    try:
+        return json.loads((STATE / "confirmed-rules.json").read_text()).get("fingerprint", "")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def save_confirmed_rules(fingerprint: str):
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        tmp = STATE / "confirmed-rules.json.tmp"
+        tmp.write_text(json.dumps({"fingerprint": fingerprint, "at": dt.datetime.now().isoformat(timespec="seconds")}))
+        os.replace(tmp, STATE / "confirmed-rules.json")
+    except OSError:
+        pass
 
 
 # ----------------------------------------------------------------------------- docker
@@ -1055,6 +1259,26 @@ def step_runs(ctx: Ctx):
 
 
 # ----------------------------------------------------------------------------- your own commands
+def run_group(cmd: str, timeout=1800) -> subprocess.CompletedProcess:
+    """A configured command in its own process group, so a stop or timeout ends everything it started,
+    not just the shell."""
+    p = subprocess.Popen(["/bin/sh", "-c", cmd], cwd=str(HOME), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, p.returncode, out, "")
+    except BaseException:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=20)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        raise
+
+
 def step_commands(ctx: Ctx):
     key = "after_clean" if ctx.apply else "after_preview"
     raw = ctx.cfg.get("commands", key, fallback="")
@@ -1062,12 +1286,19 @@ def step_commands(ctx: Ctx):
     if not cmds:
         return
     step(f"Your own commands ({key} in settings)")
+    if ctx.scheduled and not ctx.cfg.getboolean("commands", "run_when_scheduled", fallback=False):
+        say("skipped: a scheduled run does not run your commands unless run_when_scheduled = yes in [commands]")
+        return
     for c in cmds:
         if STOP[0]:
             raise SystemExit(130)
         say(f"$ {c}")
-        r = run(["/bin/sh", "-c", c], cwd=str(HOME), timeout=1800)
-        for l in (r.stdout + r.stderr).strip().splitlines()[-20:]:
+        try:
+            r = run_group(c)
+        except subprocess.TimeoutExpired:
+            ctx.fail(c, "command timed out after 30 min; it and everything it started were stopped")
+            continue
+        for l in (r.stdout or "").strip().splitlines()[-20:]:
             say("  " + l[:150])
         if r.returncode:
             ctx.fail(c, f"hook exited {r.returncode}")
@@ -1131,8 +1362,110 @@ def step_report(ctx: Ctx):
         say(f"{gb(du_k(p))} {tilde(str(p))} ({marker}; retained, included in parent folder totals)")
 
 
+# ----------------------------------------------------------------------------- schedule
+SCHED_LABEL = "local.disk-cleanup.scheduled"
+LAUNCH_AGENTS = Path(os.environ.get("DC_LAUNCH_AGENTS", str(HOME / "Library/LaunchAgents")))
+LAUNCHCTL = os.environ.get("DC_LAUNCHCTL", "launchctl")
+
+
+def python3() -> str:
+    """A Python that runs unattended. /usr/bin/python3 is Apple's stub, which exits until the Xcode licence is
+    accepted, so it is the last choice (same order as the menu bar app)."""
+    for p in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+              "/Library/Developer/CommandLineTools/usr/bin/python3", "/usr/bin/python3"):
+        if os.access(p, os.X_OK):
+            return p
+    return sys.executable
+
+
+def sched_plist() -> Path:
+    return LAUNCH_AGENTS / f"{SCHED_LABEL}.plist"
+
+
+def parse_hhmm(value: str):
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", value.strip())
+    if not m:
+        raise ValueError(f"time must be HH:MM (24-hour), got {value!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def schedule_status() -> str:
+    """'daily at HH:MM' or 'off'. The LaunchAgent file is the only record of the schedule."""
+    import plistlib
+    try:
+        d = plistlib.loads(sched_plist().read_bytes())
+        t = d["StartCalendarInterval"]
+        return f"daily at {int(t['Hour']):02d}:{int(t['Minute']):02d}"
+    except (OSError, KeyError, ValueError, TypeError, plistlib.InvalidFileException):
+        return "off"
+
+
+def set_schedule(value: str) -> int:
+    """Install, change or remove the daily clean-up. launchd runs a time missed during sleep at wake."""
+    import plistlib
+    domain = f"gui/{os.getuid()}"
+    run([LAUNCHCTL, "bootout", f"{domain}/{SCHED_LABEL}"], timeout=30)  # not loaded is fine
+    if value.strip().lower() in {"off", "none", "no"}:
+        try:
+            sched_plist().unlink()
+        except FileNotFoundError:
+            pass
+        print("Scheduled clean-up: off")
+        return 0
+    try:
+        hour, minute = parse_hhmm(value)
+    except ValueError as ex:
+        print(ex, file=sys.stderr)
+        return 2
+    python = python3()
+    LOGS.mkdir(parents=True, exist_ok=True)
+    data = {
+        "Label": SCHED_LABEL,
+        # Python itself is the program launchd runs and signals, so a stop reaches its own handler (which
+        # lets a worktree removal finish); it keeps the Mac awake with caffeinate -w <its pid>.
+        "ProgramArguments": [python, str(Path(__file__).resolve()), "--apply", "--scheduled"],
+        "ExitTimeOut": 300,
+        "StartCalendarInterval": {"Hour": hour, "Minute": minute},
+        "WorkingDirectory": str(HOME),
+        "StandardOutPath": str(LOGS / "scheduled-launchd.log"),
+        "StandardErrorPath": str(LOGS / "scheduled-launchd.log"),
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
+        "Nice": 10,
+    }
+    LAUNCH_AGENTS.mkdir(parents=True, exist_ok=True)
+    tmp = sched_plist().with_suffix(".tmp")
+    tmp.write_bytes(plistlib.dumps(data))
+    os.replace(tmp, sched_plist())
+    r = run([LAUNCHCTL, "bootstrap", domain, str(sched_plist())], timeout=30)
+    if r.returncode:
+        print(f"Wrote {sched_plist()} but launchctl could not load it: {r.stderr.strip()}", file=sys.stderr)
+        return 1
+    print(f"Scheduled clean-up: daily at {hour:02d}:{minute:02d} (a time missed while asleep runs at wake)")
+    return 0
+
+
+def on_battery() -> bool:
+    if os.environ.get("DC_ASSUME_AC") == "1":  # tests
+        return False
+    r = run(["pmset", "-g", "batt"], timeout=10)
+    return r.returncode == 0 and "'Battery Power'" in r.stdout
+
+
+def notify(title: str, body: str):
+    if os.environ.get("DC_NO_NOTIFY") == "1":  # tests
+        return
+
+    def esc(s):
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+    run(["osascript", "-e", f'display notification "{esc(body)}" with title "{esc(title)}"'], timeout=15)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--schedule", metavar="HH:MM|off", help="Run Clean up every day at this time, or 'off'")
+    parser.add_argument("--schedule-status", action="store_true", help="Print the daily schedule")
+    parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)  # set by the LaunchAgent
     for flag, help_text in [
         ("apply", "Apply verified cache cleanup"), ("init-config", "Initialize settings"),
         ("retire-worktrees", "Accepted for compatibility; Clean up retires eligible worktrees"),
@@ -1149,18 +1482,36 @@ def main() -> int:
         load_config()
         print(CONFIG)
         return 0
+    if options.schedule_status:
+        print(schedule_status())
+        return 0
+    if options.schedule:
+        return set_schedule(options.schedule)
+    if options.scheduled and (not apply or options.idle_caches):
+        parser.error("--scheduled is only for the daily LaunchAgent (normal --apply)")
     LOGS.mkdir(parents=True, exist_ok=True)
     STATE.mkdir(parents=True, exist_ok=True)
+    if options.scheduled and on_battery():
+        print(f"{dt.datetime.now():%Y-%m-%d %H:%M} scheduled clean-up skipped: on battery power")
+        notify("Scheduled disk clean-up skipped", "The Mac was on battery power. It runs again tomorrow.")
+        return 0
     lockf = open(STATE / "run.lock", "w")
     try:
         fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         print("Another clean-up is already running.", file=sys.stderr)
+        if options.scheduled:
+            notify("Scheduled disk clean-up skipped", "Another clean-up was already running.")
         return 3
+    if options.scheduled and os.path.exists("/usr/bin/caffeinate"):
+        # keep the Mac awake while this process lives; the in-use checks would be stale after a sleep
+        subprocess.Popen(["/usr/bin/caffeinate", "-i", "-w", str(os.getpid())],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     signal.signal(signal.SIGTERM, on_term)
     signal.signal(signal.SIGINT, on_term)
     stamp = dt.datetime.now().strftime("%Y-%m-%d-%H%M%S")
-    log = LOGS / f"{stamp}-{'apply' if apply else 'preview'}.log"
+    kind = "scheduled" if options.scheduled else ("apply" if apply else "preview")
+    log = LOGS / f"{stamp}-{kind}.log"
     tee = subprocess.Popen(["tee", str(log)], stdin=subprocess.PIPE, text=True)
     sys.stdout = sys.stderr = tee.stdin
     last = LOGS / "last.log"
@@ -1201,6 +1552,7 @@ def main() -> int:
         interrupted = True
         rc = 130
     finally:
+        ctx.sync_journal()
         end = free_k()
         print()
         print("Time per step: " + ", ".join(times))
@@ -1214,6 +1566,13 @@ def main() -> int:
         sys.stdout.flush()
         tee.stdin.close()
         tee.wait()
+        if options.scheduled:
+            freed = (end - start) * 1024 / 1e9
+            notify("Scheduled disk clean-up " + ("stopped" if interrupted else "finished" if rc == 0 else "had problems"),
+                   f"Free space {'+' if freed >= 0 else ''}{freed:.1f} GB, now {end * 1024 / 1e9:.0f} GB. "
+                   + (f"Removed {len(ctx.worktrees_removed)} worktrees ({', '.join(ctx.worktrees_removed[:2])}"
+                      f"{', …' if len(ctx.worktrees_removed) > 2 else ''}). " if ctx.worktrees_removed else "")
+                   + ("" if rc == 0 else f"{ctx.errors} errors. ") + "Menu bar: Show last report.")
     return rc
 
 

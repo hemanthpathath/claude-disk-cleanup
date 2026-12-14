@@ -148,6 +148,37 @@ class CacheTests(unittest.TestCase):
         journal=dc.STATE/(self.ctx.run_id+'-actions.jsonl')
         self.assertEqual(json.loads(journal.read_text())['status'],'intent')
 
+    def test_parallel_go_scan_error_aborts_instead_of_skipping_a_folder(self):
+        for d in ('ab', 'cd'):
+            (self.root/d).mkdir()
+        (self.root/'cd'/('cd'+'0'*62+'-a')).write_bytes(b'x')
+        os.chmod(self.root/'ab', 0)
+        try:
+            with self.assertRaises(PermissionError):
+                dc.go_cache_scan(self.root, 0)
+        finally:
+            os.chmod(self.root/'ab', 0o755)
+
+    def test_cache_journal_batches_but_worktree_records_sync_each_line(self):
+        with patch.object(dc.os, 'fsync') as fsync:
+            self.ctx.record(self.root/'f', 'intent', sync=False)
+            self.assertEqual(fsync.call_count, 0, 'cache lines are synced in batches')
+            self.ctx.record(self.root/'wt', 'intent', operation='retire-worktree')
+            self.assertEqual(fsync.call_count, 1, 'a worktree line is synced before the removal')
+            self.ctx.sync_journal()
+            self.assertEqual(fsync.call_count, 1, 'nothing left unsynced')
+        journal = dc.STATE/(self.ctx.run_id+'-actions.jsonl')
+        self.assertEqual(len(journal.read_text().splitlines()), 2, 'every line reaches the file at once')
+
+    def test_scheduled_run_skips_commands_unless_opted_in(self):
+        self.ctx.scheduled = True
+        self.ctx.cfg.set('commands', 'after_clean', 'touch '+str(self.root/'ran'))
+        dc.step_commands(self.ctx)
+        self.assertFalse((self.root/'ran').exists())
+        self.ctx.cfg.set('commands', 'run_when_scheduled', 'yes')
+        dc.step_commands(self.ctx)
+        self.assertTrue((self.root/'ran').exists())
+
     def test_process_activity_fails_closed(self):
         with patch.object(dc,'run',return_value=subprocess.CompletedProcess([],1,'','denied')):
             with self.assertRaises(RuntimeError):dc.process_activity()

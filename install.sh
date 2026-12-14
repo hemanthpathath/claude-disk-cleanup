@@ -29,5 +29,5 @@ launchctl bootstrap "$DOMAIN" "$PLIST"
 mkdir -p "$HOME/.local/bin"
 ln -sf "$APP/Contents/Resources/disk_cleanup.py" "$HOME/.local/bin/disk-cleanup"
 chmod +x "$APP/Contents/Resources/disk_cleanup.py"
-/usr/bin/python3 "$APP/Contents/Resources/disk_cleanup.py" --init-config >/dev/null
+python3 "$APP/Contents/Resources/disk_cleanup.py" --init-config >/dev/null
 echo "Installed $APP; it starts at login and is running now (menu bar: drive icon with free space). Terminal: disk-cleanup [--apply]. Settings: ~/.config/disk-cleanup/config.ini"

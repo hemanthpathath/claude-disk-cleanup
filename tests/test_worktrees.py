@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parent.parent / "bin/disk_cleanup.py"
-PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+PY = sys.executable  # /usr/bin/python3 is a stub that fails until the Xcode licence is accepted
 OLD = time.time() - 5 * 86400
 
 
@@ -88,8 +88,33 @@ def main():
     p = add("badlog"); expect["badlog"] = "remove"        # history log names a commit git no longer has
     (p / "d.txt").write_text("d"); git("add", ".", cwd=p); git("commit", "-qm", "kept by history only", cwd=p)
     badlog_sha = git("rev-parse", "HEAD", cwd=p); git("reset", "-q", "--hard", "HEAD~1", cwd=p)
+    # .gitmodules alone, never initialised: no submodule data, so it can go
     p = add("submod"); (p / ".gitmodules").write_text('[submodule "x"]\n\tpath = x\n\turl = ../x\n')
-    git("add", ".gitmodules", cwd=p); git("commit", "-qm", "sub", cwd=p); git("push", "-q", "origin", "b/submod", cwd=p); expect["submod"] = "keep"
+    git("add", ".gitmodules", cwd=p); git("commit", "-qm", "sub", cwd=p); git("push", "-q", "origin", "b/submod", cwd=p); expect["submod"] = "remove"
+    # initialised submodule: its history lives in this worktree's git data
+    p = add("submod-init"); (p / ".gitmodules").write_text('[submodule "x"]\n\tpath = x\n\turl = ../x\n')
+    git("add", ".gitmodules", cwd=p); git("commit", "-qm", "sub", cwd=p); git("push", "-q", "origin", "b/submod-init", cwd=p)
+    expect["submod-init"] = "keep"
+    # a gitlink in the index but not in .gitmodules, with a whole repository checked out at it
+    p = add("gitlink")
+    head = git("rev-parse", "HEAD", cwd=p)
+    sh("git", "clone", "-q", str(remote), str(p / "vend")); git("checkout", "-q", head, cwd=p / "vend")
+    git("update-index", "--add", "--cacheinfo", f"160000,{head},vend", cwd=p); git("commit", "-qm", "gitlink", cwd=p)
+    git("push", "-q", "origin", "b/gitlink", cwd=p); expect["gitlink"] = "keep"
+    # reinstallable folders: pnpm's node_modules (marker present) is neither archived nor counted
+    big = os.urandom(60 * 1024 * 1024)
+    p = add("pnpm-modules"); (p / "node_modules/pkg").mkdir(parents=True); (p / "node_modules/.modules.yaml").write_text("x")
+    (p / "node_modules/pkg/big.bin").write_bytes(big); (p / ".env").write_text("K=1\n"); expect["pnpm-modules"] = "remove"
+    # ...but not while a pnpm patch is being edited inside it (that edit exists nowhere else)
+    p = add("pnpm-patching"); (p / "node_modules/.pnpm_patches/pkg").mkdir(parents=True)
+    (p / "node_modules/.modules.yaml").write_text("x"); (p / "node_modules/.pnpm_patches/pkg/big.bin").write_bytes(big)
+    expect["pnpm-patching"] = "keep"
+    # ...and never with a repository cloned somewhere inside it
+    p = add("modules-repo"); (p / "node_modules/a/b").mkdir(parents=True); (p / "node_modules/.modules.yaml").write_text("x")
+    sh("git", "init", "-q", str(p / "node_modules/a/b/debugging")); expect["modules-repo"] = "keep"
+    # chats left open: unused for 20 days no longer protects; a seconds-not-ms timestamp counts as in use
+    p = add("chat-idle"); expect["chat-idle"] = "remove"
+    p = add("chat-bad-ts"); expect["chat-bad-ts"] = "keep"
 
     # worktrees outside .claude/worktrees: someone's own copy (kept) and one opted in via clean_also
     for name in ("mine", "scratch-1"):
@@ -101,6 +126,8 @@ def main():
             make_old(wts / name)
     gd = lambda n: Path(git("rev-parse", "--absolute-git-dir", cwd=wts / n))
     (gd("merging") / "MERGE_HEAD").write_text(git("rev-parse", "HEAD", cwd=repo) + "\n")
+    (gd("submod-init") / "modules/x").mkdir(parents=True); (gd("submod-init") / "modules/x/HEAD").write_text("ref\n")
+    make_old(wts / "submod-init")
     gdb = gd("badlog")
     with open(gdb / "logs/HEAD", "a") as f:  # a commit missing from the object store
         f.write(f"{'1' * 40} {'2' * 40} t <t@t> 1700000000 +0000\treset: bogus\n")
@@ -114,11 +141,16 @@ def main():
 
     app = home / "Library/Application Support/Claude/claude-code-sessions/acct/org"
     app.mkdir(parents=True)
-    rec = lambda sid, cwd, arch: (app / f"local_{sid}.json").write_text(json.dumps(
-        {"sessionId": f"local_{sid}", "cliSessionId": sid, "cwd": str(cwd), "isArchived": arch}))
+    def rec(sid, cwd, arch, **extra):
+        f = app / f"local_{sid}.json"
+        f.write_text(json.dumps({"sessionId": f"local_{sid}", "cliSessionId": sid, "cwd": str(cwd), "isArchived": arch, **extra}))
+        return f
     rec("open1", wts / "chat-open", False)
     rec("arch1", wts / "chat-archived", True)
     rec("main1", repo, False)  # a chat working in the main clone must not protect its worktrees
+    twenty_days = time.time() - 20 * 86400
+    f = rec("idle1", wts / "chat-idle", False, lastActivityAt=int(twenty_days * 1000)); os.utime(f, (twenty_days, twenty_days))
+    f = rec("badts1", wts / "chat-bad-ts", False, lastActivityAt=int(twenty_days)); os.utime(f, (twenty_days, twenty_days))
     proj = home / ".claude/projects/-code-repo"
     proj.mkdir(parents=True)
     (proj / "cli1.jsonl").write_text(json.dumps({"cwd": str(wts / "cli-chat"), "type": "user"}) + "\n")
@@ -170,6 +202,44 @@ def main():
             fails.append("unique ignored build/log content was not backed up")
         if not os.path.isdir(wts / "live-lock") or "locked" not in sh("git", "worktree", "list", "--porcelain", cwd=repo):
             fails.append("live lock was released")
+        pn = [t for t in tgzs if "pnpm-modules" in t.name]
+        names = set(tarfile.open(pn[0]).getnames()) if pn else set()
+        if ".env" not in names:
+            fails.append("pnpm-modules: .env was not saved")
+        if any(n.startswith("node_modules") for n in names):
+            fails.append("pnpm-modules: reinstallable node_modules was archived")
+
+        # ---- scheduled runs: limits that a Clean up you start yourself does not have
+        senv = {**env, "DC_STEPS": "worktrees,commands", "DC_ASSUME_AC": "1", "DC_NO_NOTIFY": "1"}
+        marker = tmp / "hook-ran"
+        cfg = home / ".config/disk-cleanup/config.ini"
+        base_cfg = cfg.read_text() + f"[commands]\nafter_clean =\n    touch {marker}\n"
+        cfg.write_text(base_cfg)
+        sh(PY, str(TOOL), "--apply", env=senv)  # you confirm these rules (and your command runs)
+        if not marker.exists():
+            fails.append("a Clean up you started did not run your command")
+        marker.unlink(missing_ok=True)
+
+        def fresh(*names):
+            for n in names:
+                add(n); make_old(wts / n)
+
+        fresh("sched-a", "sched-b")
+        sh(PY, str(TOOL), "--apply", "--scheduled", env=senv)
+        if (wts / "sched-a").exists() or (wts / "sched-b").exists():
+            fails.append("scheduled run with confirmed rules did not remove eligible worktrees")
+        if marker.exists():
+            fails.append("scheduled run ran your commands without run_when_scheduled")
+        fresh("sched-c", "sched-d")
+        cfg.write_text(base_cfg.replace("[paths]", "[limits]\nscheduled_max_worktrees = 1\n\n[paths]"))
+        out = sh(PY, str(TOOL), "--apply", "--scheduled", env=senv)
+        if not ((wts / "sched-c").exists() and (wts / "sched-d").exists()) or "Run Clean up now once" not in out:
+            fails.append("scheduled run removed worktrees under rules nobody confirmed")
+        sh(PY, str(TOOL), "--apply", env=senv)  # confirm the new rules (removes c and d)
+        fresh("sched-e", "sched-f")
+        out = sh(PY, str(TOOL), "--apply", "--scheduled", env=senv)
+        if not ((wts / "sched-e").exists() and (wts / "sched-f").exists()) or "more than scheduled_max_worktrees" not in out:
+            fails.append("scheduled run went over scheduled_max_worktrees")
     finally:
         holder.kill()
     print("\nFAILED:\n  " + "\n  ".join(fails) if fails else f"\nall {len(expect)} cases passed ({tmp})")

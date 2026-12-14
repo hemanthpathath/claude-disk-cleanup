@@ -4,7 +4,10 @@ import AppKit
 
 let home = FileManager.default.homeDirectoryForCurrentUser
 let script = Bundle.main.url(forResource: "disk_cleanup", withExtension: "py")!
-let python = FileManager.default.isExecutableFile(atPath: "/usr/bin/python3") ? "/usr/bin/python3" : "/opt/homebrew/bin/python3"
+// /usr/bin/python3 is Apple's stub: it refuses to run until the Xcode licence is accepted, so prefer a real install.
+let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3",
+              "/Library/Developer/CommandLineTools/usr/bin/python3", "/usr/bin/python3"]
+    .first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
 let logsDir = home.appendingPathComponent("Library/Logs/DiskCleanup")
 let lastLog = logsDir.appendingPathComponent("last.log")
 let configFile = home.appendingPathComponent(".config/disk-cleanup/config.ini")
@@ -76,6 +79,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             m.addItem(action("Clear recent Go/lint caches…", #selector(clearRecentCaches)))
         }
         m.addItem(.separator())
+        let sched = scriptOutput(["--schedule-status"]) ?? "off"
+        m.addItem(disabled("Daily clean-up: \(sched)"))
+        let sub = NSMenu()
+        for t in ["Off", "09:00", "11:00", "13:00", "18:00", "22:00"] {
+            let i = action(t, #selector(setSchedule(_:)))
+            i.representedObject = t
+            i.state = (t == "Off" ? sched == "off" : sched.hasSuffix(t)) ? .on : .off
+            sub.addItem(i)
+        }
+        sub.addItem(.separator())
+        sub.addItem(action("Other time…", #selector(otherScheduleTime)))
+        let schedItem = NSMenuItem(title: "Schedule daily clean-up", action: nil, keyEquivalent: "")
+        schedItem.submenu = sub
+        m.addItem(schedItem)
+        m.addItem(.separator())
         let last = action("Show last report", #selector(showLast))
         last.isEnabled = FileManager.default.fileExists(atPath: lastLog.path)
         m.addItem(last)
@@ -95,11 +113,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.messageText = "Clean up now?"
         a.informativeText = """
         Removes Go and lint cache entries no build has used for a few hours (builds just redo \
-        those pieces), old download-cache files, and worktrees that no open chat or program uses, \
-        that are clean, idle for a day and have every commit on a remote. Each worktree is backed \
-        up first. Runs the commands in your settings.
+        those pieces), old download-cache files, and worktrees that no open chat or program uses \
+        (a chat left unused for open_chat_idle_days in settings no longer counts), that are clean, \
+        idle for a day and have every commit on a remote. Each worktree is backed up first; installed \
+        packages (node_modules) are not, as they reinstall.
 
-        Chat history, databases, Docker volumes, simulator data and agent workspaces are kept.
+        This also confirms the current rules for the daily clean-up, if you scheduled one.
+
+        Chat history, databases, Docker volumes, simulator data and agent workspaces are kept, \
+        except what the commands in your settings remove: they run too, outside these rules.
 
         Review the report for removed, skipped or failed items. Takes a few minutes.
         """
@@ -205,6 +227,65 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSWorkspace.shared.open([configFile], withApplicationAt: te, configuration: NSWorkspace.OpenConfiguration())
     }
     @objc func quit() { proc?.terminate(); NSApp.terminate(nil) }
+
+    /// Runs the engine with arguments and returns its trimmed output (nil if it failed).
+    func scriptOutput(_ args: [String]) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: python)
+        p.arguments = [script.path] + args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let out = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return p.terminationStatus == 0 ? out : nil
+    }
+
+    func applySchedule(_ value: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: python)
+        p.arguments = [script.path, "--schedule", value]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { notify("Disk Cleanup", "Could not change the schedule."); return }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        p.waitUntilExit()
+        notify(p.terminationStatus == 0 ? "Disk Cleanup schedule changed" : "Disk Cleanup schedule not changed", out)
+    }
+
+    @objc func setSchedule(_ sender: NSMenuItem) {
+        guard let t = sender.representedObject as? String else { return }
+        if t == "Off" { applySchedule("off"); return }
+        let a = NSAlert()
+        a.messageText = "Clean up every day at \(t)?"
+        a.informativeText = """
+        Runs the same clean-up as "Clean up now…" without asking, every day at \(t) \
+        (if the Mac is asleep then, as soon as it wakes). It is skipped on battery power. \
+        A notification reports the result; the report is under Show last report.
+        """
+        a.addButton(withTitle: "Schedule")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        if a.runModal() == .alertFirstButtonReturn { applySchedule(t) }
+    }
+
+    @objc func otherScheduleTime() {
+        let a = NSAlert()
+        a.messageText = "Daily clean-up time (24-hour HH:MM)"
+        a.informativeText = "Runs the same clean-up as \"Clean up now…\" without asking, every day at this time."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        field.placeholderString = "11:00"
+        a.accessoryView = field
+        a.addButton(withTitle: "Schedule")
+        a.addButton(withTitle: "Cancel")
+        NSApp.activate(ignoringOtherApps: true)
+        a.window.initialFirstResponder = field
+        if a.runModal() == .alertFirstButtonReturn { applySchedule(field.stringValue) }
+    }
 
     func notify(_ title: String, _ body: String) {
         func esc(_ s: String) -> String { s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") }

@@ -5,14 +5,34 @@ request. The normal cleanup action preserves source worktrees, chat history, dat
 volumes, simulator device data and agent workspaces.
 
 The menu bar shows current free space: orange below 100 GB and red below 50 GB. It starts at login
-and refreshes that display every minute. **It does not schedule or run cleanup automatically.**
+and refreshes that display every minute. It cleans up only when you ask, or daily at a time you choose
+(**Schedule daily clean-up**, off by default).
 
 - **Preview cleanup** reports eligible cache files and items needing a separate decision.
 - **Clean up now…** asks first, then removes Go/lint cache entries unused for a few hours, old
   download-cache files and eligible worktrees, and runs your configured commands. Uncertain items are skipped.
 - **Clear recent Go/lint caches…** requires a separate confirmation that builds and their launchers
   are paused for the entire cleanup. This can clear recent Go/lint cache entries too.
+- **Schedule daily clean-up** runs the same clean-up every day at a time you pick (see below).
 - **Show last report**, **Open logs folder**, **Open settings…** show results and configuration.
+
+## Daily clean-up
+
+```bash
+disk-cleanup --schedule 11:00     # every day at 11:00
+disk-cleanup --schedule-status    # "daily at 11:00" or "off"
+disk-cleanup --schedule off
+```
+
+This installs a LaunchAgent (`~/Library/LaunchAgents/local.disk-cleanup.scheduled.plist`); a time missed while
+the Mac sleeps runs when it wakes. Nobody watches a scheduled run, so it is stricter than one you start:
+
+- It is skipped on battery power, keeps the Mac awake while it runs, and posts a notification with the result.
+- It removes worktrees only under rules you have confirmed: after any change to the rules or to `[limits]`
+  and `[paths]` it removes none until you run **Clean up now…** once yourself.
+- If more than `scheduled_max_worktrees` (10) qualify, it removes none and says so in the report.
+- It does not run your `[commands]` unless `run_when_scheduled = yes`.
+- If another clean-up is running, it stops at once (the report says so).
 
 The completion notification reports the observed change in free space. Other applications may write
 or remove files during a run, so that change is distinct from the allocation of files removed by this
@@ -77,13 +97,25 @@ A worktree is preserved if any of these hold:
 
 - It is the main checkout, matches `protect`, contains a protected descendant, or overlaps `never`.
 - It was not made by Claude and was not opted in through `clean_also`.
-- An open Claude chat, recent terminal transcript, running program or mounted container uses it.
+- An open Claude chat, recent terminal transcript, running program or mounted container uses it. A chat
+  left open but unused for `open_chat_idle_days` (14; its last activity in the app record, the record
+  and its transcripts) no longer counts; a program still running there always does. Chats that wake on a
+  schedule of their own are not visible to this check.
 - It has uncommitted or untracked work, a Git operation in progress, special index flags, a sparse
-  checkout, submodules, its own refs, or commits absent from cached remote-tracking refs.
+  checkout, initialised submodules (submodule data in its git folder, or any file in a submodule path from
+  `.gitmodules` or the index), its own refs, or commits absent from cached remote-tracking refs. A
+  `.gitmodules` file whose submodules were never set up holds no data and does not keep a worktree; this
+  is checked again just before removal.
 - Its history cannot be checked, it changed recently, or its activity changed after the preview.
 - Its ignored content cannot be backed up completely within the configured size limit.
 
-Ignored files are not discarded because their name resembles build output. Before removal the app
+Ignored files are archived, except folders listed in `regenerable` (default `node_modules`, `.next`,
+`.turbo` and Python caches): those are reinstalled by a package manager or rebuilt, so they are neither
+archived nor counted toward `ignored_backup_mb`. `node_modules` qualifies only with a pnpm or npm marker
+file and no unsaved pnpm patch (`.pnpm_patches`); edits made by hand inside `node_modules` (for example a
+patch-package edit not yet saved to `patches/`) are not detected. Every ignored folder, reinstallable or
+not, is still searched for a repository inside it, which keeps the worktree. Name matching is exact; a
+`build`, `dist` or `.cache` folder is always archived. Before removal the app
 saves Git/reflog backup refs and a unique archive of ignored files, then verifies the archive. Keep
 those backups until you have verified recovery. Remote checks use locally cached remote-tracking
 refs; they do not prove the current contents of a server.
@@ -107,6 +139,8 @@ idle_hours = 24
 go_idle_hours = 3
 run_days = 14
 ignored_backup_mb = 50
+open_chat_idle_days = 14
+scheduled_max_worktrees = 10
 
 [paths]
 # Source worktrees preserved during retirement.
@@ -128,6 +162,8 @@ run_dirs =
 # after_clean runs on Clean up; after_preview on Preview (give a dry-run form there).
 after_clean =
 after_preview =
+# a scheduled run skips your commands unless this is yes
+run_when_scheduled = no
 ```
 
 Reports separate AI history and databases from generated artifacts, worktrees and caches. Broad
@@ -146,7 +182,10 @@ app.
 
 ## Install and verify
 
-Needs macOS 14+, Xcode command line tools (`xcode-select --install`), Python 3 and Git.
+Needs macOS 14+, Xcode command line tools (`xcode-select --install`), Python 3 and Git. The app and the
+daily job use Homebrew's Python, then the command line tools' copy; `/usr/bin/python3` is Apple's stub,
+which refuses to run until the Xcode licence is accepted, so it is the last choice. `build.sh` falls back to
+the command line tools compiler for the same reason.
 
 ```bash
 ./build.sh && ./install.sh       # installs ~/Applications/DiskCleanup.app and the terminal command
@@ -154,6 +193,7 @@ Needs macOS 14+, Xcode command line tools (`xcode-select --install`), Python 3 a
 python3 tests/test_worktrees.py  # throwaway repository
 python3 tests/test_caches.py     # throwaway home/cache paths
 python3 tests/test_transcripts.py
+python3 tests/test_schedule.py   # throwaway LaunchAgents folder, launchctl stubbed
 ```
 
 The installed script is bundled in `~/Applications/DiskCleanup.app`. Rebuild and reinstall after
