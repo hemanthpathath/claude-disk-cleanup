@@ -102,6 +102,12 @@ regenerable =
     .mypy_cache
     .ruff_cache
 
+[alerts]
+# Worktrees holding work that is on no remote (uncommitted files or unpushed commits) are never removed,
+# so they are the one thing that can grow unnoticed. Every report lists them with their sizes; when
+# together they use more than this many GB, a scheduled run also sends a notification. 0 = never notify.
+unpushed_work_gb = 20
+
 [commands]
 # Shell commands run right after the worktree step (before Docker), one per line, from your home folder.
 # Use them for tools that clean up after themselves (dev databases, Docker stacks of a dev tool).
@@ -139,6 +145,7 @@ class Ctx:
         self.today = dt.date.today().isoformat()
         self.removed_k = 0
         self.worktrees_removed: list[str] = []
+        self.held_work = None  # (count, GB, alert limit in GB) of worktrees kept for work that is on no remote
         self.options = options or argparse.Namespace(retire_worktrees=False, docker_cleanup=False,
             run_hooks=False, idle_caches=False, builds_paused=False, refresh_report=False)
         self.scheduled = bool(getattr(self.options, "scheduled", False))
@@ -1159,6 +1166,61 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
     return None
 
 
+HOLDS_WORK = re.compile(r"uncommitted or untracked files$|^has commits that are on no remote$")
+
+
+def held_work_sizes(paths) -> dict:
+    """KiB per kept worktree. du on a worktree is slow, so a size measured within a day is reused; the ones
+    to measure go to one du call, so files they share (hard links) are counted once."""
+    f = STATE / "held-work-sizes.json"
+    try:
+        known = json.loads(f.read_text())
+        known = known if isinstance(known, dict) else {}
+    except Exception:
+        known = {}
+    now, out, todo = time.time(), {}, []
+    for p in paths:
+        e = known.get(p)
+        if isinstance(e, list) and len(e) == 2 and all(isinstance(x, (int, float)) for x in e) and 0 <= now - e[1] < 86400:
+            out[p] = [int(e[0]), e[1]]
+        else:
+            todo.append(p)
+    if todo:
+        r = run(["du", "-sk", *todo], timeout=1800)
+        got = {l.split("\t", 1)[1]: int(l.split("\t", 1)[0]) for l in r.stdout.splitlines()
+               if "\t" in l and l.split("\t", 1)[0].isdigit()}
+        for p in todo:
+            out[p] = [got.get(p, 0), now]
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out))
+        os.replace(tmp, f)
+    except OSError:
+        pass
+    return {p: v[0] for p, v in out.items()}
+
+
+def report_held_work(ctx: Ctx, kept: dict):
+    """Worktrees kept because their work is on no remote, listed with sizes on every run. Nothing removes
+    them, so they are what can grow unnoticed; past the limit a scheduled run sends a notification."""
+    held = sorted({real(p): why for why, ps in kept.items() if HOLDS_WORK.search(why) for p in ps}.items())
+    limit = ctx.cfg.getfloat("alerts", "unpushed_work_gb", fallback=20.0)
+    if not held:
+        ctx.held_work = (0, 0.0, limit)
+        return
+    sizes = held_work_sizes([p for p, _ in held])
+    total = sum(sizes.values()) * 1024 / 1e9
+    ctx.held_work = (len(held), total, limit)
+    over = limit > 0 and total > limit
+    say(f"holding work that is on no remote (never removed): {len(held)} worktrees, {total:.1f} GB"
+        + (f"; ABOVE your {limit:g} GB alert" if over else f" (alert above {limit:g} GB)" if limit > 0 else ""))
+    for p, why in sorted(held, key=lambda x: -sizes.get(x[0], 0))[:15]:
+        say(f"  {sizes.get(p, 0) * 1024 / 1e9:>6.1f} GB  {tilde(p)}  ({why})")
+    if len(held) > 15:
+        say(f"  ... and {len(held) - 15} more")
+
+
 def step_worktrees(ctx: Ctx):
     step("Worktrees: clean, every commit on a remote, unused, and no chat or program using them")
     chat_raw, note = chat_folders(ctx)
@@ -1185,6 +1247,7 @@ def step_worktrees(ctx: Ctx):
         extra += f"; backs up {len(info['lost'])} commits only its history had" if info["lost"] else ""
         say(f"  {gb(sizes[wt]):>8}  {tilde(wt)}  ({why}{extra})")
     say("kept: " + "; ".join(f"{len(v)} {k}" for k, v in sorted(kept.items(), key=lambda kv: -len(kv[1]))))
+    report_held_work(ctx, kept)
     if not ctx.apply:
         return
     fingerprint = rules_fingerprint(ctx)
@@ -1453,6 +1516,10 @@ def on_battery() -> bool:
 
 
 def notify(title: str, body: str):
+    sink = os.environ.get("DC_NOTIFY_LOG")  # tests: what would have been shown
+    if sink:
+        with open(sink, "a") as f:
+            f.write(f"{title}\t{body}\n")
     if os.environ.get("DC_NO_NOTIFY") == "1":  # tests
         return
 
@@ -1573,6 +1640,11 @@ def main() -> int:
                    + (f"Removed {len(ctx.worktrees_removed)} worktrees ({', '.join(ctx.worktrees_removed[:2])}"
                       f"{', …' if len(ctx.worktrees_removed) > 2 else ''}). " if ctx.worktrees_removed else "")
                    + ("" if rc == 0 else f"{ctx.errors} errors. ") + "Menu bar: Show last report.")
+            n, total, limit = ctx.held_work or (0, 0.0, 0.0)
+            if limit > 0 and total > limit and not interrupted:
+                notify("Disk clean-up: work that is not on the server",
+                       f"{n} working copies holding unpushed or uncommitted work use {total:.0f} GB, above your "
+                       f"{limit:g} GB limit. They are never removed automatically. Menu bar: Show last report.")
     return rc
 
 

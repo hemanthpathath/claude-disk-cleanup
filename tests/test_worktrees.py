@@ -174,6 +174,14 @@ def main():
             fails.append("preview changed something")
         out = sh(PY, str(TOOL), "--apply", env=env)
         print(out)
+        # worktrees kept for work that is on no remote are listed with sizes, and only those
+        held = out.split("holding work that is on no remote", 1)[1].split("removed ", 1)[0] if "holding work that is on no remote" in out else ""
+        for name in ("dirty", "untracked", "unpushed"):
+            if f"/{name}  (" not in held:
+                fails.append(f"{name}: not listed among the worktrees holding work that is on no remote")
+        for name in ("clean", "workspace-1", "chat-open"):
+            if f"/{name}  (" in held:
+                fails.append(f"{name}: listed as holding work that is on no remote")
         for name, want in expect.items():
             got = "keep" if (wts / name).exists() else "remove"
             if got != want:
@@ -240,6 +248,29 @@ def main():
         out = sh(PY, str(TOOL), "--apply", "--scheduled", env=senv)
         if not ((wts / "sched-e").exists() and (wts / "sched-f").exists()) or "more than scheduled_max_worktrees" not in out:
             fails.append("scheduled run went over scheduled_max_worktrees")
+
+        # ---- alert: a scheduled run notifies when worktrees holding work on no remote pass the limit
+        notes = tmp / "notifications.txt"
+        aenv = {**senv, "DC_NOTIFY_LOG": str(notes)}
+        seen = lambda: notes.read_text() if notes.exists() else ""
+        cfg.write_text(cfg.read_text() + "\n[alerts]\nunpushed_work_gb = 0.000001\n")
+        out = sh(PY, str(TOOL), "--apply", "--scheduled", env=aenv)
+        if "ABOVE your" not in out or "work that is not on the server" not in seen():
+            fails.append("scheduled run did not alert on worktrees holding unpushed work past the limit")
+        notes.unlink(missing_ok=True)
+        out = sh(PY, str(TOOL), "--apply", env=aenv)
+        if "work that is not on the server" in seen() or "ABOVE your" not in out:
+            fails.append("a Clean up you started should show the alert in its report, without a notification")
+        notes.unlink(missing_ok=True)
+        cfg.write_text(cfg.read_text().replace("unpushed_work_gb = 0.000001", "unpushed_work_gb = 0"))
+        out = sh(PY, str(TOOL), "--apply", "--scheduled", env=aenv)
+        if "work that is not on the server" in seen() or "ABOVE your" in out:
+            fails.append("the alert fired although unpushed_work_gb = 0 turns it off")
+        notes.unlink(missing_ok=True)
+        cfg.write_text(cfg.read_text().replace("unpushed_work_gb = 0", "unpushed_work_gb = 100000"))
+        out = sh(PY, str(TOOL), "--apply", "--scheduled", env=aenv)
+        if "work that is not on the server" in seen() or "holding work that is on no remote" not in out or "ABOVE your" in out:
+            fails.append("under the limit: the alert fired, or the report did not list the held worktrees")
     finally:
         holder.kill()
     print("\nFAILED:\n  " + "\n  ".join(fails) if fails else f"\nall {len(expect)} cases passed ({tmp})")

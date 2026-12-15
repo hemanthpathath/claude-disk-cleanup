@@ -31,6 +31,9 @@ the Mac sleeps runs when it wakes. Nobody watches a scheduled run, so it is stri
 - It removes worktrees only under rules you have confirmed: after any change to the rules or to `[limits]`
   and `[paths]` it removes none until you run **Clean up now…** once yourself.
 - If more than `scheduled_max_worktrees` (10) qualify, it removes none and says so in the report.
+- Worktrees holding work that is on no remote (uncommitted files or unpushed commits) are never removed.
+  Every report lists them with their sizes. When together they use more than `unpushed_work_gb` (20, under
+  `[alerts]`; 0 turns it off), a scheduled run sends a second notification saying so.
 - It does not run your `[commands]` unless `run_when_scheduled = yes`.
 - If another clean-up is running, it stops at once (the report says so).
 
