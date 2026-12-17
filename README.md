@@ -129,6 +129,30 @@ Restore a retired worktree with the exact backup ref printed in its report:
 git worktree add <directory> <backup-ref>
 ```
 
+### Folders a chat marked as finished
+
+A chat knows when its work is done; this app cannot tell that from the outside. So a chat's end-of-work
+clean-up (the `finish-chat` skill) leaves a tag for its folder in `~/.claude/finished-chats/`: one small JSON
+file naming the folder, its branch and commit, the time, what the clean-up verified, and what is allowed
+(`remove`, or only `trim` when work is still held there).
+
+A tag is a reason to look, never permission. It counts only while it still fits the folder: same branch,
+same commit, and nothing touched since it was written. A tag that no longer fits is ignored and named in
+the report. Every rule above still applies, with these differences for a tagged folder:
+
+- The `idle_hours` wait becomes `finished_grace_minutes` (15).
+- A chat record left open no longer protects it. A program still running in it always does.
+- Work that landed by squash is recognised. Its commits are on no remote, but merging them into the server's
+  main branch, as last fetched, would change nothing. The tag has to claim this and the app checks it; the
+  commit still gets a backup ref and the branch stays.
+- A tagged folder that must still be kept (work only there, a pull request still open) is trimmed: its
+  reinstallable folders, the same `regenerable` names and markers as above, are removed. Nothing else in it
+  is touched.
+
+The report lists tagged folders that are kept, with the reason, and what would be trimmed. Tags whose folder
+is gone are dropped. A scheduled run does none of this until a Clean up you started has confirmed the rules.
+Set `finished_grace_minutes = 0` to ignore tags.
+
 ## Settings and reporting
 
 Settings live at `~/.config/disk-cleanup/config.ini`, written on first run. Use **Open settings…** or
@@ -167,6 +191,9 @@ after_clean =
 after_preview =
 # a scheduled run skips your commands unless this is yes
 run_when_scheduled = no
+# commands the daily scheduled run does run, whatever the line above says; list only ones that are safe
+# with nobody watching
+after_scheduled =
 ```
 
 Reports separate AI history and databases from generated artifacts, worktrees and caches. Broad

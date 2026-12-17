@@ -40,6 +40,7 @@ STATE = Path(os.environ.get("DC_STATE", str(HOME / "Library/Application Support/
 LOGS = Path(os.environ.get("DC_LOGS", str(HOME / "Library/Logs/DiskCleanup")))
 CLAUDE_APP = Path(os.environ.get("DC_CLAUDE_APP", str(HOME / "Library/Application Support/Claude/claude-code-sessions")))
 CLAUDE_PROJECTS = Path(os.environ.get("DC_CLAUDE_PROJECTS", str(HOME / ".claude/projects")))
+FINISHED_TAGS = Path(os.environ.get("DC_FINISHED_TAGS", str(HOME / ".claude/finished-chats")))
 os.environ["GIT_OPTIONAL_LOCKS"] = "0"  # git status must not take index.lock under a running agent
 os.environ["PATH"] = os.pathsep.join([str(HOME / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin",
                                       "/usr/bin", "/bin", "/usr/sbin", "/sbin", os.environ.get("PATH", "")])
@@ -68,6 +69,14 @@ ignored_backup_mb = 50
 open_chat_idle_days = 14
 # A scheduled run removes at most this many worktrees; if more qualify it removes none and says so.
 scheduled_max_worktrees = 10
+# A chat that ran its end-of-work clean-up (the finish-chat skill) leaves a tag for its folder in
+# ~/.claude/finished-chats. A tag is a reason to look, never permission: it counts only while it still fits
+# the folder (same branch and commit, nothing touched since it was written), and every other rule still
+# applies. For a tagged folder: the idle_hours wait becomes this many minutes; a chat record left open no
+# longer protects it (a running program still does); work that landed by squash is recognised by comparing
+# its content with the server's main branch as last fetched; and in tagged folders that must still be kept,
+# the reinstallable folders (regenerable, below) are removed. 0 = ignore tags.
+finished_grace_minutes = 15
 
 [paths]
 # Worktrees that are never removed: your own long-lived working copies.
@@ -120,9 +129,14 @@ after_clean =
 after_preview =
 # The daily scheduled clean-up runs nobody is watching, so it skips these commands unless this is yes.
 run_when_scheduled = no
+# Commands the daily scheduled clean-up does run, one per line, whatever run_when_scheduled says. List only
+# ones that are safe with nobody watching.
+after_scheduled =
 """
 
 APP_WORKTREES: set[str] = set()
+CHAT_LAST_USE: dict[str, float] = {}  # normalised folder -> last use of any chat that names it (set by chat_folders)
+TAG_TAIL_S = 300  # a chat's closing words after its clean-up tagged the folder do not count as new use
 STOP = [False]
 CRITICAL = [False]
 
@@ -623,6 +637,11 @@ def chat_folders(ctx: Ctx):
     """Folders Claude chats use. Returns (open_paths, archived_cli_ids, source_note)."""
     open_paths: set[str] = set()
     APP_WORKTREES.clear()
+    CHAT_LAST_USE.clear()
+
+    def used(folders, when):
+        for f in folders:
+            CHAT_LAST_USE[norm(f)] = max(CHAT_LAST_USE.get(norm(f), 0.0), when)
     archived_cli: set[str] = set()
     known_cli: set[str] = set()
     open_chats = []  # (cli ids, folders, last use from the record) for chats not archived
@@ -689,9 +708,11 @@ def chat_folders(ctx: Ctx):
             n_idle += 1
         else:
             open_paths.update(folders)
+            used(folders, last)
     for chat_id, folders in tx_by_chat.items():
         if chat_id not in idle_cli:
             open_paths.update(folders)
+            used(folders, tx_last.get(chat_id, now))
     note = (f"{n_open} open ({n_idle} unused for {idle_days}+ days, so not protecting) and {n_arch} archived chats"
             f" in the Claude app, {n_tx} transcripts"
             if app_known else f"Claude app records missing or unreadable ({n_bad}); all {n_tx} transcripts protect their folders")
@@ -824,7 +845,9 @@ def worktrees(main: str):
 
 
 def git_dir(wt: str) -> str:
-    return real(git("rev-parse", "--absolute-git-dir", cwd=wt).stdout.strip())
+    r = git("rev-parse", "--absolute-git-dir", cwd=wt)
+    out = r.stdout.strip()
+    return real(out) if r.returncode == 0 and out else ""
 
 
 def last_activity(wt: str, gd: str) -> float:
@@ -947,8 +970,91 @@ def nested_mount(path: str) -> bool:
     return False
 
 
-def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_files, clean_also=()):
-    """Returns (verdict, reason, info). verdict: remove | keep."""
+def tag_file(wt: str) -> Path:
+    return FINISHED_TAGS / (hashlib.sha256(real(wt).encode()).hexdigest()[:16] + ".json")
+
+
+def finished_tag(ctx: Ctx, wt: str, gd: str):
+    """The finished-chat tag that still fits this worktree, as (tag, ""), else (None, why it does not count).
+    A tag fits while the folder is on the branch and commit it names and nothing in it was touched since."""
+    if cfg_int(ctx, "finished_grace_minutes") <= 0:
+        return None, ""
+    try:
+        tag = json.loads(tag_file(wt).read_text())
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, ValueError):
+        return None, "its finished tag cannot be read"
+    at = tag.get("tagged_at") if isinstance(tag, dict) else None
+    if (not isinstance(tag, dict) or tag.get("version") != 1 or not isinstance(tag.get("allow"), list)
+            or isinstance(at, bool) or not isinstance(at, (int, float)) or at > time.time() + 60):
+        return None, "its finished tag is not one this app understands"
+    if real(str(tag.get("folder", ""))) != real(wt):
+        return None, "its finished tag names another folder"
+    head = git("rev-parse", "--verify", "-q", "HEAD", cwd=wt).stdout.strip()
+    branch = git("symbolic-ref", "-q", "--short", "HEAD", cwd=wt).stdout.strip()
+    if not head or tag.get("head") != head or (tag.get("branch") or "") != branch:
+        return None, "its finished tag is out of date (the branch or commit changed since)"
+    trimmed = tag.get("trimmed_at")
+    touched = max(at, trimmed if isinstance(trimmed, (int, float)) and not isinstance(trimmed, bool) else 0)
+    if last_activity(wt, gd) > touched + 120:
+        return None, "its finished tag is out of date (the folder was used since)"
+    # Edits deep in the tree move no time the check above reads; git's own account of the folder does. A tag
+    # written when that account could not be read carries none and is not trusted.
+    st = git("status", "--porcelain", "--untracked-files=all", cwd=wt)
+    if not tag.get("status") or st.returncode != 0 or hashlib.sha256(st.stdout.encode()).hexdigest() != tag["status"]:
+        return None, "its finished tag is out of date (files changed since)"
+    return tag, ""
+
+
+def chat_since_tag(wn: str, chat_paths, tag) -> bool:
+    """Whether a chat that names this folder (or one inside it) has been used since the tag was written.
+    A chat with no known last use counts as used."""
+    limit = (tag["tagged_at"] + TAG_TAIL_S) if tag else float("-inf")
+    return any(CHAT_LAST_USE.get(p, float("inf")) > limit for p in chat_paths if inside(p, wn))
+
+
+def landed_in_default(wt: str, head: str) -> bool:
+    """Whether merging this commit into the server's main branch, as last fetched, would change nothing:
+    everything its commits hold is already there. That is how a branch looks after it landed by squash."""
+    named = git("symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", cwd=wt)
+    names = [named.stdout.strip()] if named.returncode == 0 and named.stdout.strip().startswith("origin/") else []
+    for name in names + ["origin/main", "origin/master"]:
+        if git("rev-parse", "-q", "--verify", f"refs/remotes/{name}^{{commit}}", cwd=wt).returncode == 0:
+            merged = git("merge-tree", "--write-tree", name, head, cwd=wt)
+            tree = git("rev-parse", "-q", "--verify", f"{name}^{{tree}}", cwd=wt).stdout.strip()
+            return merged.returncode == 0 and bool(tree) and merged.stdout.splitlines()[:1] == [tree]
+    return False
+
+
+def holds_repository(full: str) -> bool:
+    for base, dirs, files in os.walk(full, followlinks=False):
+        if ".git" in dirs or ".git" in files:
+            return True
+    return False
+
+
+def trim_list(ctx: Ctx, wt: str):
+    """Reinstallable ignored folders in a worktree as [(relative path, kB)]; None if they cannot be listed
+    or a repository sits inside one of them."""
+    names = regen_names(ctx)
+    r = git("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", cwd=wt)
+    if r.returncode != 0:
+        return None
+    found = []
+    for rel in filter(None, r.stdout.split("\0")):
+        if not regenerable_dir(wt, rel, names):
+            continue
+        full = os.path.join(wt, rel)
+        if holds_repository(full):
+            return None
+        found.append((rel.rstrip("/"), du_k(full)))
+    return found
+
+
+def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_files, clean_also=(), mark=None):
+    """Returns (verdict, reason, info). verdict: remove | keep. `mark`, when given, receives the finished-chat
+    tag that fits the worktree and whether the worktree passed every rule that protects a folder in use."""
     wt = real(e["path"])
     if e["prunable"] or not os.path.isdir(wt):
         return "keep", "folder already gone (git worktree prune tidies it)", {}
@@ -962,7 +1068,14 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
                    or (e["locked"] is not None and LOCK_RE.match(e["locked"].strip()) is not None))
     if not claude_made and not matches(wt, clean_also):
         return "keep", "not made by Claude (add it to clean_also in settings to include it)", {}
-    if any(inside(p, wn) for p in chat_paths):
+    gd = git_dir(wt)
+    tag, tag_note = finished_tag(ctx, wt, gd) if gd and os.path.isdir(gd) else (None, "")
+    if mark is not None:
+        mark.update(tag=tag, tag_note=tag_note)  # the report names every tagged folder, whatever keeps it
+    # A chat that tagged its folder as finished stops protecting it by its record, but only while every chat
+    # naming the folder has been silent since the tag. A running program always protects it.
+    chat_here = any(inside(p, wn) for p in chat_paths)
+    if chat_here and chat_since_tag(wn, chat_paths, tag):
         return "keep", "a Claude chat works in it", {}
     if path_busy(wt, open_files):
         return "keep", "a running program or container is using it", {}
@@ -976,12 +1089,15 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
         stale_lock = True
     if nested_mount(wt):
         return "keep", "contains a mounted filesystem", {}
-    gd = git_dir(wt)
     if not gd or not os.path.isdir(gd):
         return "keep", "cannot read its git data", {}
     for f in IN_PROGRESS:
         if os.path.exists(os.path.join(gd, f)):
             return "keep", f"a {f.lower().replace('_', ' ')} is in progress", {}
+    if mark is not None:
+        mark.update(tag=tag, gd=gd, past_guards=True)
+    if chat_here and not (tag and "remove" in tag["allow"]):
+        return "keep", "a Claude chat works in it", {}  # a tag that only allows trimming never frees the folder
     sub = submodule_data(wt)
     if sub:
         return "keep", sub, {}
@@ -1003,16 +1119,26 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
     if not head:
         return "keep", "no commit yet", {}
     on_remote = git("for-each-ref", "--count=1", "--contains", head, "--format=%(refname)", "refs/remotes", cwd=wt).stdout.strip()
+    may_go = tag is not None and "remove" in tag["allow"]
+    landed = False
     if not on_remote:
-        return "keep", "has commits that are on no remote", {}
+        landed = may_go and tag.get("work") == "landed" and landed_in_default(wt, head)
+        if not landed:
+            return "keep", "has commits that are on no remote", {}
     own_refs = git("for-each-ref", "--format=%(refname)", "refs/worktree", "refs/bisect", cwd=wt).stdout.strip()
     if own_refs:
         return "keep", "has refs of its own (refs/worktree or bisect)", {}
     lost = reflog_only_commits(wt, gd)
     if lost is None:
         return "keep", "too many commits only its history log remembers", {}
+    need_h = cfg_int(ctx, "idle_hours")
+    if may_go:
+        grace = cfg_int(ctx, "finished_grace_minutes")
+        if (time.time() - tag["tagged_at"]) / 60 < grace:
+            return "keep", f"its chat finished less than {grace} minutes ago", {}
+        need_h = grace / 60
     idle_h = (time.time() - last_activity(wt, gd)) / 3600
-    if idle_h < cfg_int(ctx, "idle_hours"):
+    if idle_h < need_h:
         return "keep", f"used {idle_h:.0f}h ago", {}
     cap_k = cfg_int(ctx, "ignored_backup_mb") * 1024
     keep_files, total_k = ignored_keep_list(wt, cap_k, regen_names(ctx))
@@ -1020,8 +1146,11 @@ def judge(ctx: Ctx, main: str, e: dict, protect_globs, never, chat_paths, open_f
         why = {-1: "could not list its ignored files", -2: "a git repository sits inside its ignored files"}.get(
             total_k, f"over {cap_k // 1024} MB of ignored files requiring preservation")
         return "keep", why, {}
-    return "remove", f"clean, all commits on a remote, idle {idle_h / 24:.0f}d", {
-        "head": head, "gd": gd, "stale_lock": stale_lock, "keep_files": keep_files, "lock": e["locked"], "lost": lost}
+    where = "its work is already in main" if landed else "all commits on a remote"
+    why = f"its chat finished and tagged it; clean, {where}" if may_go else f"clean, {where}, idle {idle_h / 24:.0f}d"
+    return "remove", why, {
+        "head": head, "gd": gd, "stale_lock": stale_lock, "keep_files": keep_files, "lock": e["locked"], "lost": lost,
+        "idle_hours": need_h, "tagged": may_go}
 
 
 def reflog_only_commits(wt: str, gd: str):
@@ -1060,7 +1189,11 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
     if nested_mount(wt) or path_protected(ctx, Path(wt)):
         return "mounted filesystem or protected path"
     wn = norm(wt)
-    if any(inside(p, wn) for p in chat_paths):
+    tagged = bool(info.get("tagged"))
+    tag = finished_tag(ctx, wt, gd)[0] if tagged else None
+    if tagged and not (tag and "remove" in tag["allow"]):
+        return "its finished tag no longer fits it"
+    if chat_since_tag(wn, chat_paths, tag):
         return "a chat started using it"
     if path_busy(wt, open_files):
         return "a program started using it"
@@ -1072,7 +1205,7 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
         return "changed since the scan"
     if git("rev-parse", "HEAD", cwd=wt).stdout.strip() != info["head"]:
         return "moved since the scan"
-    if (time.time() - last_activity(wt, gd)) / 3600 < cfg_int(ctx, "idle_hours"):
+    if (time.time() - last_activity(wt, gd)) / 3600 < info.get("idle_hours", cfg_int(ctx, "idle_hours")):
         return "used since the scan"
     lockf = os.path.join(gd, "locked")
     now_lock = Path(lockf).read_text().strip() if os.path.exists(lockf) else None
@@ -1136,7 +1269,10 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
         return "mounted filesystem appeared during backup"
     fresh_chats, _ = chat_folders(ctx)
     fresh_open = in_use_paths()
-    if any(inside(norm(p), wn) for p in fresh_chats) or path_busy(wt, fresh_open):
+    tag = finished_tag(ctx, wt, gd)[0] if tagged else None
+    if tagged and not tag:
+        return "its finished tag stopped fitting it during backup"
+    if chat_since_tag(wn, {norm(p) for p in fresh_chats}, tag) or path_busy(wt, fresh_open):
         return "a chat or program started using it during backup"
     current_keep, _ = ignored_keep_list(wt, cfg_int(ctx, "ignored_backup_mb") * 1024, regen_names(ctx))
     if current_keep != keep_files or ignored_snapshot() != ignored_before:
@@ -1161,6 +1297,10 @@ def remove_worktree(ctx: Ctx, main: str, wt: str, info: dict, chat_paths, open_f
         partial = " (partly removed)" if not os.path.isdir(os.path.join(wt, ".git")) and os.path.isdir(wt) else ""
         return (r.stderr.strip().splitlines() or ["git refused"])[-1] + partial
     ctx.record(wt, "removed", operation="retire-worktree", backup_ref=ref)
+    try:
+        tag_file(wt).unlink()
+    except OSError:
+        pass
     if STOP[0]:
         raise SystemExit(130)
     return None
@@ -1232,13 +1372,27 @@ def step_worktrees(ctx: Ctx):
     repos = discover_repos(ctx, chat_raw)
     say(f"{len(repos)} repositories: " + ", ".join(tilde(m) for m in sorted(repos.values())))
     plan, kept = [], {}
+    trims, tagged_kept, stale_tags = [], [], []
     for common, main in sorted(repos.items(), key=lambda kv: kv[1]):
         for e in worktrees(main):
-            v, why, info = judge(ctx, main, e, protect, never, chat_paths, open_files, cfg_paths(ctx, "clean_also"))
+            mark = {}
+            v, why, info = judge(ctx, main, e, protect, never, chat_paths, open_files, cfg_paths(ctx, "clean_also"), mark)
             if v == "remove":
                 plan.append((main, real(e["path"]), why, info))
-            else:
-                kept.setdefault(why if not why.startswith("used ") else "used in the last day", []).append(e["path"])
+                continue
+            kept.setdefault(why if not why.startswith("used ") else "used in the last day", []).append(e["path"])
+            if mark.get("tag_note"):
+                stale_tags.append((e["path"], mark["tag_note"]))
+            tag = mark.get("tag")
+            if tag:
+                tagged_kept.append((e["path"], why))
+                # A finished chat's folder that must stay still gives back what can be reinstalled, once
+                # the tag has stood as long as a removal would wait.
+                waited = (time.time() - tag["tagged_at"]) / 60 >= cfg_int(ctx, "finished_grace_minutes")
+                if mark.get("past_guards") and "trim" in tag["allow"] and waited:
+                    items = trim_list(ctx, real(e["path"]))
+                    if items:
+                        trims.append((real(e["path"]), mark["gd"], items))
     sizes = {wt: du_k(wt) for _, wt, _, _ in plan}
     say(f"to remove: {len(plan)} worktrees, {gb(sum(sizes.values()))}")
     for main, wt, why, info in plan:
@@ -1247,6 +1401,17 @@ def step_worktrees(ctx: Ctx):
         extra += f"; backs up {len(info['lost'])} commits only its history had" if info["lost"] else ""
         say(f"  {gb(sizes[wt]):>8}  {tilde(wt)}  ({why}{extra})")
     say("kept: " + "; ".join(f"{len(v)} {k}" for k, v in sorted(kept.items(), key=lambda kv: -len(kv[1]))))
+    if tagged_kept or trims or stale_tags:
+        say(f"finished chats (tagged by the finish-chat clean-up): {len(tagged_kept)} folders kept for now")
+        for path, why in tagged_kept:
+            say(f"            {tilde(path)}  ({why})")
+        trim_k = sum(k for _, _, items in trims for _, k in items)
+        say(f"   to trim in them: {sum(len(i) for _, _, i in trims)} reinstallable folders in {len(trims)} worktrees, {gb(trim_k)}")
+        for wt, _, items in trims:
+            say(f"  {gb(sum(k for _, k in items)):>8}  {tilde(wt)}  ({', '.join(rel for rel, _ in items[:4])}"
+                + (f" and {len(items) - 4} more" if len(items) > 4 else "") + ")")
+        for path, note in stale_tags:
+            say(f"   tag ignored: {tilde(path)}  ({note})")
     report_held_work(ctx, kept)
     if not ctx.apply:
         return
@@ -1280,11 +1445,74 @@ def step_worktrees(ctx: Ctx):
             ctx.removed_k += sizes[wt]
             ctx.worktrees_removed.append(os.path.basename(wt))
     say(f"removed {done}; backup refs under refs/backup/disk-cleanup/{ctx.today}/ in each repository")
+    trimmed = trim_finished(ctx, trims)
+    if trims:
+        say(f"trimmed {trimmed} reinstallable folders in finished chats' worktrees")
+    forget_orphan_tags()
     if not ctx.scheduled:
         save_confirmed_rules(fingerprint)  # a Clean up you started confirms these rules for scheduled runs
 
 
-RULES_VERSION = "3"  # bump when the worktree rules change, so scheduled runs wait for a confirmed Clean up
+def trim_finished(ctx: Ctx, trims) -> int:
+    """Remove reinstallable folders from tagged worktrees that are kept. Everything is checked again first."""
+    done = 0
+    names = regen_names(ctx)
+    for wt, gd, items in trims:
+        if STOP[0]:
+            raise SystemExit(130)
+        tag, _ = finished_tag(ctx, wt, gd)
+        if not tag or "trim" not in tag["allow"]:
+            say(f"  not trimmed {tilde(wt)}: its finished tag no longer fits it")
+            continue
+        chats = {norm(p) for p in chat_folders(ctx)[0]}
+        if (nested_mount(wt) or path_protected(ctx, Path(wt)) or path_busy(wt, in_use_paths())
+                or chat_since_tag(norm(wt), chats, tag)):
+            say(f"  not trimmed {tilde(wt)}: a chat or program started using it, or it is protected")
+            continue
+        for rel, k in items:
+            full = os.path.join(wt, rel)
+            # the folder itself, where git listed it: not something a link now points to from that place
+            if real(full) != os.path.join(real(wt), rel) or not regenerable_dir(wt, rel + "/", names) or holds_repository(full):
+                continue
+            ctx.record(full, "intent", operation="trim-finished")
+            try:
+                shutil.rmtree(full)
+            except OSError as ex:
+                ctx.fail(full, f"could not remove a reinstallable folder ({ex})")
+                continue
+            ctx.record(full, "removed", operation="trim-finished")
+            ctx.removed_k += k
+            done += 1
+        # Removing a folder changes its parent's time; note the trim so the tag still fits afterwards.
+        try:
+            tag["trimmed_at"] = time.time()
+            tmp = tag_file(wt).with_suffix(".tmp")
+            tmp.write_text(json.dumps(tag, indent=1) + "\n")
+            os.replace(tmp, tag_file(wt))
+        except OSError:
+            pass
+    return done
+
+
+def forget_orphan_tags():
+    """Drop tags whose folder is gone: the app archived the chat, or this app removed the worktree."""
+    try:
+        files = list(FINISHED_TAGS.glob("*.json"))
+    except OSError:
+        return
+    for f in files:
+        try:
+            folder = json.loads(f.read_text()).get("folder")
+        except (OSError, ValueError, AttributeError):
+            continue
+        if isinstance(folder, str) and folder.startswith("/") and not os.path.lexists(folder):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+
+
+RULES_VERSION = "4"  # bump when the worktree rules change, so scheduled runs wait for a confirmed Clean up
 
 
 def rules_fingerprint(ctx: Ctx) -> str:
@@ -1343,14 +1571,22 @@ def run_group(cmd: str, timeout=1800) -> subprocess.CompletedProcess:
 
 
 def step_commands(ctx: Ctx):
+    def listed(key):
+        raw = ctx.cfg.get("commands", key, fallback="")
+        return [l.strip() for l in raw.splitlines() if l.strip() and not l.strip().startswith("#")]
     key = "after_clean" if ctx.apply else "after_preview"
-    raw = ctx.cfg.get("commands", key, fallback="")
-    cmds = [l.strip() for l in raw.splitlines() if l.strip() and not l.strip().startswith("#")]
+    # The daily scheduled clean-up, which nobody watches, runs only the commands listed for it.
+    unwatched = ctx.scheduled and not ctx.cfg.getboolean("commands", "run_when_scheduled", fallback=False)
+    if unwatched and ctx.apply and listed("after_scheduled"):
+        key = "after_scheduled"
+        unwatched = False
+    cmds = listed(key)
     if not cmds:
         return
     step(f"Your own commands ({key} in settings)")
-    if ctx.scheduled and not ctx.cfg.getboolean("commands", "run_when_scheduled", fallback=False):
-        say("skipped: a scheduled run does not run your commands unless run_when_scheduled = yes in [commands]")
+    if unwatched:
+        say("skipped: a scheduled run does not run your commands unless run_when_scheduled = yes in [commands] "
+            "(or they are listed under after_scheduled)")
         return
     for c in cmds:
         if STOP[0]:
